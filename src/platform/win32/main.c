@@ -11,14 +11,15 @@
  */
 #include <windows.h>
 #include <windowsx.h>
+#include <ole2.h> /* before commdlg.h, which declares PrintDlgEx only when COM is there */
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
-#include <ole2.h>
 #include <richedit.h>
 #include <richole.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <spellcheck.h>
 #include <tom.h>
 #include <uxtheme.h>
 #include <winhttp.h>
@@ -35,6 +36,8 @@
 #include "core/render_rtf.h"
 #include "core/md_write.h"
 #include "core/md_html.h"
+#include "core/md_edit.h"
+#include "core/html2md.h"
 #include "install.h"
 #include "olecb.h"
 #include "resource.h"
@@ -49,11 +52,19 @@
 #define TIMER_RESIZE 2
 #define TIMER_WORDS 3
 #define TIMER_SYNC 4
+#define TIMER_RECOVER 5  /* write crash recovery copies after a pause in typing */
+#define TIMER_AUTOSAVE 6 /* Auto Save after a pause in typing */
+#define TIMER_NOTICE 7   /* a status bar notice has been shown long enough */
+#define TIMER_OUTLINE 8  /* rebuild the outline after a pause in typing */
 #define RENDER_DELAY 220
 #define WM_APP_OPEN    (WM_APP + 1)
 #define WM_APP_IMAGES  (WM_APP + 7) /* lParam: dropped_images *, dropped pictures to link */
 #define WM_APP_TREE    (WM_APP + 2) /* open a file picked in the sidebar */
 #define WM_APP_UPDATE  (WM_APP + 3) /* the update check has an answer */
+#define WM_APP_GAP     (WM_APP + 4) /* the Read view caret landed between blocks */
+#define WM_APP_SLASH   (WM_APP + 5) /* a key changed the text after the slash menu's "/" */
+#define GRID_CLASS     L"Domdly.Grid"
+#define SLASH_CLASS    L"Domdly.Slash"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -61,9 +72,10 @@
 #define DWMWA_CAPTION_COLOR_ 35
 #define DWMWA_TEXT_COLOR_    36
 
-enum { HOT_NONE, HOT_MENU, HOT_ZOOM, HOT_EDIT, HOT_READ, HOT_THEME, HOT_SAVE, HOT_NEWTAB, HOT_SIDEBTN, HOT_SIDEHEAD, HOT_SPLIT, HOT_VER, HOT_PATH };
+enum { HOT_NONE, HOT_MENU, HOT_ZOOM, HOT_EDIT, HOT_READ, HOT_THEME, HOT_SAVE, HOT_NEWTAB, HOT_SIDEBTN, HOT_SIDEHEAD, HOT_SPLIT, HOT_VER, HOT_PATH,
+       HOT_SIDE_FILES, HOT_SIDE_OUTLINE };
 enum { ICON_MENU, ICON_SUN, ICON_MOON, ICON_HALF, ICON_SAVE, ICON_PLUS, ICON_CLOSE, ICON_SIDEBAR, ICON_SIDEBAR_ON, ICON_CHEVRON,
-       ICON_BULLETS, ICON_NUMBERS, ICON_TASK, ICON_QUOTE, ICON_LINK, ICON_HR };
+       ICON_BULLETS, ICON_NUMBERS, ICON_TASK, ICON_QUOTE, ICON_LINK, ICON_HR, ICON_TABLE };
 
 typedef struct palette {
     COLORREF doc_bg, doc_fg, bar_bg, bar_border, bar_fg, bar_muted, hover, track, pill, pill_border, accent, drop_bg;
@@ -115,16 +127,22 @@ static const fmt_btn g_fmt[] = {
     {IDM_LINK, FB_ICON, ICON_LINK, NULL, L"Link (Ctrl+K)"},
     {IDM_CODEBLOCK, FB_MONO, 0, L"{}", L"Code block (Ctrl+Shift+`)"},
     {IDM_HR, FB_ICON, ICON_HR, NULL, L"Horizontal rule"},
+    {IDM_TABLE, FB_ICON, ICON_TABLE, NULL, L"Table: choose a size"},
 };
 #define FMT_COUNT ((int)(sizeof g_fmt / sizeof g_fmt[0]))
 static RECT g_rc_fmt, g_rc_fbtn[FMT_COUNT];
 static HWND g_tree;          /* files sidebar (a tree view) */
+static HWND g_outline;       /* the sidebar's other mode: the document's headings */
+static int g_outline_count;  /* headings listed */
+static int g_outline_quiet;  /* outline selection changed by Domdly, not the user */
+static RECT g_rc_sidetabs, g_rc_side_files, g_rc_side_outline; /* Files | Outline switch */
 static WCHAR g_tree_root[DOMDLY_PATH_MAX]; /* folder the sidebar shows */
 static int g_tree_drag;      /* resizing the sidebar */
 static int g_tree_quiet;     /* selection changed by Domdly, not the user */
 static RECT g_rc_save, g_rc_top, g_rc_bottom, g_rc_menu, g_rc_zoom, g_rc_seg, g_rc_edit, g_rc_read, g_rc_theme;
 static int g_hot, g_pressed, g_tracking;
 static WCHAR g_status[256];
+static WCHAR g_notice[256]; /* a message that stays in the status bar for a few seconds */
 
 static HFONT g_font_ui, g_font_bold, g_font_small, g_font_big, g_font_tiny;
 /* letters on the formatting toolbar: bold B, italic I, struck S, code, headings */
@@ -152,8 +170,12 @@ typedef struct doc_tab {
     int has_path, crlf;
     text_encoding enc;
     POINT read_scroll;
+    unsigned rec_id;  /* name of its crash recovery file */
+    int rec_dirty;    /* changed since the recovery file was written */
+    int rec_written;  /* a recovery file exists */
 } doc_tab;
 static doc_tab g_tabs[MAX_TABS];
+static unsigned g_rec_next = 1; /* next recovery file number */
 static int g_ntabs = 1, g_cur;
 static RECT g_rc_tab[MAX_TABS], g_rc_tabx[MAX_TABS], g_rc_newtab;
 #define HOT_TAB 100  /* + tab index */
@@ -205,6 +227,27 @@ static float SF(float px) { return px * (float)g_dpi / 96.0f; }
 static int is_read(void) { return S.view == VIEW_PREVIEW; }
 static void tree_sync(int refresh);
 static void tree_toggle(void);
+static void set_side_mode(int mode);
+static void outline_rebuild(void);
+static void outline_changed(void);
+static void outline_track(void);
+static int slash_message(HWND h, UINT m, WPARAM w, LPARAM l);
+static void slash_open(HWND view, LONG slash_cp);
+static void slash_update(void);
+static void slash_close(void);
+static int edit_table_tab(int back);
+static int paste_html_edit(HWND h);
+static int paste_html_read(void);
+static char *clipboard_html_md(void);
+static void cmd_table_picker(void);
+static void cmd_move_block(int dir);
+static void table_op(int op);
+static void spell_lang_menu_fill(void);
+static void set_spell_lang(int i);
+static HMENU g_spell_menu;
+static RECT g_grid_anchor;
+static int g_grid_anchor_set;
+static int g_slash_eat; /* swallow the character of the key that applied or closed the slash menu */
 static void tree_pick_folder(void);
 static void tree_apply_theme(void);
 static void cmd_check_updates(void);
@@ -677,6 +720,13 @@ static float sdf_format_icon(float x, float y, const icon_t *ic)
         ring_t b = {{s * 0.2f, 0, s * 0.3f, s * 0.17f, s * 0.17f}, s * 0.075f};
         return dmin(sdf_ring(px, py, &a), sdf_ring(px, py, &b));
     }
+    case ICON_TABLE: { /* a small grid: outline, a row line and a column line */
+        ring_t box = {{cx, cy, s * 0.44f, s * 0.38f, s * 0.08f}, w};
+        seg_t row = {cx - s * 0.44f, cy - s * 0.1f, cx + s * 0.44f, cy - s * 0.1f, w};
+        seg_t row2 = {cx - s * 0.44f, cy + s * 0.14f, cx + s * 0.44f, cy + s * 0.14f, w};
+        seg_t col = {cx - s * 0.06f, cy - s * 0.1f, cx - s * 0.06f, cy + s * 0.38f, w};
+        return dmin(sdf_ring(x, y, &box), dmin(dmin(sd_seg(x, y, &row), sd_seg(x, y, &row2)), sd_seg(x, y, &col)));
+    }
     default: { /* ICON_HR: a rule between two lines of text */
         seg_t top = {cx - s * 0.3f, cy - s * 0.34f, cx + s * 0.3f, cy - s * 0.34f, s * 0.04f};
         seg_t mid = {cx - s * 0.48f, cy, cx + s * 0.48f, cy, s * 0.075f};
@@ -951,29 +1001,55 @@ static void paint_chrome(HDC dc)
     draw_icon(dc, &g_rc_sidebtn, S.tree_open ? ICON_SIDEBAR_ON : ICON_SIDEBAR, SF(16),
               S.tree_open || g_hot == HOT_SIDEBTN ? P.bar_fg : P.bar_muted);
 
-    /* files sidebar: folder name on top, the tree view below it */
+    /* sidebar: the Files | Outline switch on top; the folder name and the
+       tree, or the outline, below it */
     if (S.tree_open && g_rc_side.right > g_rc_side.left) {
         fill_rect(dc, &g_rc_side, P.bar_bg);
         line = g_rc_side;
         line.left = line.right - 1;
         fill_rect(dc, &line, g_tree_drag ? P.accent : P.bar_border);
-        RECT hr = g_rc_sidehead;
-        InflateRect(&hr, -S_(6), -S_(4));
-        if (g_hot == HOT_SIDEHEAD) fill_round(dc, &hr, SF(6), P.hover);
-        RECT cr = hr;
-        cr.left = cr.right - S_(22);
-        draw_icon(dc, &cr, ICON_CHEVRON, SF(12), P.bar_muted);
-        RECT nr = hr;
-        nr.left += S_(10);
-        nr.right = cr.left;
-        draw_text(dc, g_tree_root[0] ? util_path_name(g_tree_root) : L"Files", &nr, g_font_bold, P.bar_fg,
-                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        if (!g_tree_root[0]) {
+        RECT seg;
+        UnionRect(&seg, &g_rc_side_files, &g_rc_side_outline);
+        float sh = (float)(seg.bottom - seg.top);
+        fill_round(dc, &seg, sh / 2, P.track);
+        for (int mode = 0; mode < 2; mode++) {
+            RECT r = mode ? g_rc_side_outline : g_rc_side_files;
+            int on = S.side_mode == mode, hot = g_hot == (mode ? HOT_SIDE_OUTLINE : HOT_SIDE_FILES);
+            if (on) {
+                RECT pill = r;
+                InflateRect(&pill, -S_(2), -S_(2));
+                fill_round(dc, &pill, (float)(pill.bottom - pill.top) / 2, P.pill);
+                stroke_round(dc, &pill, (float)(pill.bottom - pill.top) / 2, SF(1), P.pill_border);
+            }
+            draw_text(dc, mode ? L"Outline" : L"Files", &r, on ? g_font_bold : g_font_ui,
+                      on || hot ? P.bar_fg : P.bar_muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        }
+        if (S.side_mode == 0) {
+            RECT hr = g_rc_sidehead;
+            InflateRect(&hr, -S_(6), -S_(3));
+            if (g_hot == HOT_SIDEHEAD) fill_round(dc, &hr, SF(6), P.hover);
+            RECT cr = hr;
+            cr.left = cr.right - S_(22);
+            draw_icon(dc, &cr, ICON_CHEVRON, SF(12), P.bar_muted);
+            RECT nr = hr;
+            nr.left += S_(10);
+            nr.right = cr.left;
+            draw_text(dc, g_tree_root[0] ? util_path_name(g_tree_root) : L"Files", &nr, g_font_bold, P.bar_fg,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            if (!g_tree_root[0]) {
+                RECT br = g_rc_side;
+                br.top = g_rc_sidehead.bottom + S_(8);
+                br.left += S_(16);
+                br.right -= S_(16);
+                draw_text(dc, L"Open a file or choose a folder", &br, g_font_ui, P.bar_muted, DT_WORDBREAK);
+            }
+        } else if (g_outline_count == 0) {
             RECT br = g_rc_side;
-            br.top = g_rc_sidehead.bottom + S_(8);
+            br.top = g_rc_sidetabs.bottom + S_(8);
             br.left += S_(16);
             br.right -= S_(16);
-            draw_text(dc, L"Open a file or choose a folder", &br, g_font_ui, P.bar_muted, DT_WORDBREAK);
+            draw_text(dc, L"No headings yet. Lines that start with # appear here.", &br, g_font_ui, P.bar_muted,
+                      DT_WORDBREAK);
         }
     }
 
@@ -1073,7 +1149,7 @@ static void paint_chrome(HDC dc)
      * here at once (the tooltip follows after the usual delay). */
     const WCHAR *hint = NULL;
     switch (g_hot) {
-    case HOT_SAVE: hint = L"Save as Markdown or PDF: Ctrl+Shift+S   \x00B7   Save: Ctrl+S"; break;
+    case HOT_SAVE: hint = L"Save as Markdown or PDF: Ctrl+Shift+S   \x00B7   Save: Ctrl+S   \x00B7   Print: Ctrl+P"; break;
     case HOT_ZOOM: hint = L"Zoom: Ctrl+Plus / Ctrl+Minus / Ctrl+0 (or Ctrl+wheel)"; break;
     case HOT_EDIT: hint = L"Edit view: Ctrl+E switches between Edit and Read"; break;
     case HOT_READ: hint = L"Read view: Ctrl+E switches between Edit and Read"; break;
@@ -1085,6 +1161,8 @@ static void paint_chrome(HDC dc)
     }
     if (g_hot == HOT_SIDEBTN) hint = S.tree_open ? L"Hide the files sidebar: Ctrl+Shift+B" : L"Show the files sidebar: Ctrl+Shift+B";
     if (g_hot == HOT_SIDEHEAD) hint = g_tree_root[0] ? g_tree_root : L"Choose a folder";
+    if (g_hot == HOT_SIDE_FILES) hint = L"Files in the document's folder: Ctrl+Shift+B";
+    if (g_hot == HOT_SIDE_OUTLINE) hint = L"Headings of this document, click one to go there: Ctrl+Shift+O";
     if (g_hot == HOT_VER) hint = L"Open Domdly on GitHub   \x00B7   Help menu: Check for Updates on GitHub";
     if (g_hot == HOT_SPLIT) hint = L"Drag to resize the sidebar";
     if (g_hot >= HOT_FMT && g_hot < HOT_FMT + FMT_COUNT) hint = g_fmt[g_hot - HOT_FMT].tip;
@@ -1115,7 +1193,8 @@ static void paint_chrome(HDC dc)
         sr.left += text_width(dc, L"\x00B7", g_font_ui) + S_(10);
         if (g_hot == HOT_PATH) hint = L"Click to show this file in its folder";
     }
-    draw_text(dc, hint ? hint : g_status, &sr, hint ? g_font_bold : g_font_ui, hint ? P.bar_fg : P.bar_muted,
+    const WCHAR *line_text = hint ? hint : g_notice[0] ? g_notice : g_status;
+    draw_text(dc, line_text, &sr, hint || g_notice[0] ? g_font_bold : g_font_ui, hint || g_notice[0] ? P.bar_fg : P.bar_muted,
               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
     WCHAR zoom[16];
@@ -1149,7 +1228,9 @@ static int hit_test(int x, int y)
     if (PtInRect(&g_rc_menu, pt)) return HOT_MENU;
     if (PtInRect(&g_rc_sidebtn, pt)) return HOT_SIDEBTN;
     if (S.tree_open && PtInRect(&g_rc_split, pt)) return HOT_SPLIT;
-    if (S.tree_open && PtInRect(&g_rc_sidehead, pt)) return HOT_SIDEHEAD;
+    if (S.tree_open && PtInRect(&g_rc_side_files, pt)) return HOT_SIDE_FILES;
+    if (S.tree_open && PtInRect(&g_rc_side_outline, pt)) return HOT_SIDE_OUTLINE;
+    if (S.tree_open && S.side_mode == 0 && PtInRect(&g_rc_sidehead, pt)) return HOT_SIDEHEAD;
     if (PtInRect(&g_rc_top, pt)) {
         HDC dc = GetDC(g_main);
         layout_tabs(dc);
@@ -1278,12 +1359,28 @@ static void layout(void)
         if (side_w > w / 2) side_w = w / 2;
     }
     SetRect(&g_rc_side, 0, top, side_w, top + height);
-    SetRect(&g_rc_sidehead, 0, top, side_w, top + (side_w ? S_(40) : 0));
+    /* a Files | Outline switch on top; in Files mode the folder name below it */
+    int tabs_h = side_w ? S_(42) : 0;
+    SetRect(&g_rc_sidetabs, 0, top, side_w, top + tabs_h);
+    SetRectEmpty(&g_rc_side_files);
+    SetRectEmpty(&g_rc_side_outline);
+    if (side_w) {
+        int sl = S_(12), sr = side_w - S_(6) - S_(12), half = (sl + sr) / 2;
+        SetRect(&g_rc_side_files, sl, top + S_(10), half, top + S_(10) + S_(26));
+        SetRect(&g_rc_side_outline, half, g_rc_side_files.top, sr, g_rc_side_files.bottom);
+    }
+    int head_top = top + tabs_h;
+    SetRect(&g_rc_sidehead, 0, head_top, side_w, head_top + (side_w && S.side_mode == 0 ? S_(36) : 0));
     SetRect(&g_rc_split, side_w - S_(6), top, side_w, top + height);
     if (g_tree) {
         int ty = g_rc_sidehead.bottom, tw = side_w - S_(6);
         MoveWindow(g_tree, 0, ty, tw > 0 ? tw : 0, top + height - ty, TRUE);
-        ShowWindow(g_tree, S.tree_open && g_tree_root[0] ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(g_tree, S.tree_open && S.side_mode == 0 && g_tree_root[0] ? SW_SHOWNA : SW_HIDE);
+    }
+    if (g_outline) {
+        int ty = g_rc_sidetabs.bottom + S_(2), tw = side_w - S_(6);
+        MoveWindow(g_outline, 0, ty, tw > 0 ? tw : 0, top + height - ty, TRUE);
+        ShowWindow(g_outline, S.tree_open && S.side_mode == 1 && g_outline_count > 0 ? SW_SHOWNA : SW_HIDE);
     }
     w -= side_w;
 
@@ -1784,7 +1881,8 @@ static void block_node_cb(void *user, const md_node *n)
             b->cend = b->end;
             size_t el;
             const char *e = src_line(b->end, &el);
-            size_t k = e ? skip_blanks(e, el, 0) : 0;
+            /* the closing fence comes after the container prefix ("> " in a quote) */
+            size_t k = e ? skip_blanks(e, el, skip_containers(e, el, n, b->end)) : 0;
             if (b->end > b->line && e && k < el && (e[k] == '`' || e[k] == '~')) b->cend = b->end - 1;
             set_prefix(b->cont, s, j);
         } else {
@@ -1866,6 +1964,9 @@ static int preview_width_twips(void)
 }
 
 static int blk_range(int k, LONG *a, LONG *b);
+static int is_textual(int k);
+static int raw_gap(int dir, int force);
+static int gap_edge(int dir, int force);
 static void wys_flush(void);
 static void wys_place_caret(int line, long off);
 static long vis_count(LONG a, LONG cp);
@@ -1876,6 +1977,12 @@ static int g_pend = -1;      /* block followed by a new, still empty paragraph
 static int g_welcome_off;    /* the user clicked into the welcome page */
 static LONG g_pend_cp = -1;  /* where that paragraph is */
 static int g_making_pend;    /* that paragraph is being inserted right now */
+static int g_pend_line = -1; /* g_pend == -3 (a gap between blocks): source line it goes in front of */
+static LONG g_pend_ins = -1; /* ... and the paragraph mark Domdly inserted for it */
+static int g_pend_stale;     /* a gap paragraph that was left empty is still on screen */
+static int g_nav_dir;        /* last caret key: 1 down or right, -1 up or left, 0 the mouse */
+static int g_gap_posted;     /* WM_APP_GAP is on its way */
+static int g_gap_busy;       /* the caret is being moved by the gap code itself */
 static int g_force_line = -1;
 static long g_force_off;
 static int g_eat_char;       /* swallow the WM_CHAR that follows a handled key */
@@ -2000,6 +2107,18 @@ static size_t line_offset(const char *t, size_t n, int line)
     return i;
 }
 
+/* Whether a 0-based line of '\n' separated text is empty or only spaces
+ * (lines past the end count as blank). */
+static int line_blank(const char *t, size_t n, int line)
+{
+    if (line < 0) return 1;
+    size_t i = line_offset(t, n, line);
+    if (line > 0 && i >= n) return 1;
+    for (; i < n && t[i] != '\n'; i++)
+        if (t[i] != ' ' && t[i] != '\t' && t[i] != '\r') return 0;
+    return 1;
+}
+
 static void render_preview(void)
 {
     if (!g_prev) return;
@@ -2024,6 +2143,7 @@ static void render_preview(void)
         }
     }
     g_pend = -1;
+    g_pend_stale = 0; /* a stray gap paragraph goes away with the old text */
     int len = 0;
     char *text = editor_utf8(&len);
     if (!text) return;
@@ -2252,6 +2372,7 @@ static void raw_follow_caret(WPARAM key, LONG before)
         dir = cp > re ? 1 : -1;
     }
     int k = cp < rs || cp > re ? marker_for_cp(cp) : -1;
+    POINT none = {0, 0};
     if (dir > 0) {
         if (k < 0 || g_mcp[k] <= re) {
             k = -1;
@@ -2261,13 +2382,27 @@ static void raw_follow_caret(WPARAM key, LONG before)
                     break;
                 }
         }
-        if (k < 0) set_sel(g_prev, re, re);
-        else raw_leave(g_mline[k], 0);
+        if (k < 0 || !is_textual(k)) {
+            /* past the last block, or on to a table, rule or picture: the gap
+               after this block opens when there is no other way into it */
+            int line = g_raw_line, next = k >= 0 ? g_mline[k] : -1;
+            if (raw_gap(1, 0)) return;
+            if (next < 0) raw_open(line, 1, none);
+            else raw_leave(next, 0);
+            return;
+        }
+        raw_leave(g_mline[k], 0);
     } else {
         if (k < 0) k = marker_for_cp(rs); /* the region's own marker */
         if (k >= 0 && g_mcp[k] >= rs - 3) k--;
-        if (k < 0) set_sel(g_prev, rs, rs);
-        else raw_leave(g_mline[k], 1);
+        if (k < 0 || !is_textual(k)) {
+            int line = g_raw_line, prev = k >= 0 ? g_mline[k] : -1;
+            if (raw_gap(-1, 0)) return;
+            if (prev < 0) raw_open(line, 0, none);
+            else raw_leave(prev, 1);
+            return;
+        }
+        raw_leave(g_mline[k], 1);
     }
 }
 
@@ -3050,7 +3185,7 @@ static int op_replace(int ka, LONG sa, int kb, LONG sb, const char *md, int is_m
 }
 
 /* The body text style for a new paragraph (after a heading, say). */
-static void set_body_format(void)
+static void body_char_format(void)
 {
     md_rtf_options opt;
     md_rtf_default_options(&opt, g_dark);
@@ -3063,11 +3198,19 @@ static void set_body_format(void)
     cf.crTextColor = RGB((opt.colors.text >> 16) & 255, (opt.colors.text >> 8) & 255, opt.colors.text & 255);
     wcsncpy(cf.szFaceName, g_ui_family, LF_FACESIZE - 1);
     SendMessageW(g_prev, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+}
+
+static void set_body_format(void)
+{
+    body_char_format();
     PARAFORMAT2 pf;
     memset(&pf, 0, sizeof pf);
     pf.cbSize = sizeof pf;
-    pf.dwMask = PFM_STARTINDENT | PFM_OFFSET | PFM_SPACEBEFORE | PFM_SPACEAFTER;
+    pf.dwMask = PFM_STARTINDENT | PFM_OFFSET | PFM_SPACEBEFORE | PFM_SPACEAFTER | PFM_LINESPACING | PFM_ALIGNMENT;
     pf.dySpaceAfter = 200;
+    pf.bLineSpacingRule = 5; /* \sl276\slmult1 of body paragraphs: 1.15 lines */
+    pf.dyLineSpacing = 23;
+    pf.wAlignment = PFA_LEFT;
     SendMessageW(g_prev, EM_SETPARAFORMAT, 0, (LPARAM)&pf);
 }
 
@@ -3096,6 +3239,36 @@ static void op_pending_type(const char *utf8_md, int is_markdown)
         wys_render_at(0, caret);
         return;
     }
+    if (k == -3) { /* a gap next to a table, code block, rule or picture */
+        int len = 0, lines = editor_line_count(), at = g_pend_line;
+        char *t = editor_utf8(&len);
+        if (at < 0) at = 0;
+        if (at > lines) at = lines;
+        int blank_before = at == 0 || !t || line_blank(t, (size_t)len, at - 1);
+        int blank_after = at >= lines || !t || line_blank(t, (size_t)len, at);
+        free(t);
+        mdbuf o;
+        mdbuf_init(&o);
+        if (!blank_before) mdbuf_putc(&o, '\n');
+        long caret = 0;
+        if (is_markdown) {
+            mdbuf_puts(&o, utf8_md);
+        } else {
+            WCHAR *w = util_utf8_to_wide(utf8_md, -1);
+            runvec rv = {0};
+            if (w) rv_push(&rv, w, (int)wcslen(w), 0, NULL);
+            md_write_inline(rv.v, rv.n, 0, NULL, 1, &o);
+            rv_free(&rv);
+            caret = w ? (long)wcslen(w) : 0;
+            free(w);
+        }
+        if (!blank_after) mdbuf_putc(&o, '\n');
+        int line = at + (blank_before ? 0 : 1);
+        splice_source(at, at - 1, o.data ? o.data : "");
+        mdbuf_free(&o);
+        wys_render_at(line, caret);
+        return;
+    }
     if (k < 0 || k >= g_mcount) return;
     const blk *B = &g_blk[k];
     mdbuf o;
@@ -3119,6 +3292,425 @@ static void op_pending_type(const char *utf8_md, int is_markdown)
     splice_source(B->end + 1, B->end, o.data ? o.data : "");
     mdbuf_free(&o);
     wys_render_at(line, caret);
+}
+
+/* ---- room between blocks ------------------------------------------------- */
+/* A table, code block, rule, picture or HTML block has no text of its own at
+ * its edge, so without help the caret could never get in front of, behind or
+ * between such blocks. As in a word processor, moving the caret (or clicking)
+ * there opens a new empty paragraph (g_pend == -3) that becomes real once
+ * something is typed. Each gap is located twice: its source line from the
+ * parse tree, and its place in the Read view from the rendered text, where
+ * top-level blocks are separated by empty spacer paragraphs and by the rows
+ * of horizontal rules (one empty cell, no marker). */
+
+typedef struct gap_t {
+    int after;  /* top-level block before the gap (-1: the document start) */
+    int line;   /* source line the new paragraph goes in front of */
+    LONG cp;    /* where its empty paragraph goes in the Read view */
+    int before; /* cp starts a block's own paragraph: the new one goes in front of it */
+    int ok;     /* no other way in: non-text on both sides, or the document edge */
+} gap_t;
+
+typedef struct gap_run {
+    LONG a, b;          /* [a, b): spacer paragraphs and rule rows between content */
+    int prev_k, next_k; /* markers of the content around it (-1: document edge) */
+    int g0, g1;         /* its gaps */
+} gap_run;
+
+typedef struct gap_map {
+    gap_t *g;
+    int ng, gcap;
+    gap_run *r;
+    int nr, rcap;
+    int *node_of; /* marker -> top-level block */
+    int nodes;
+} gap_map;
+
+static void gap_free(gap_map *m)
+{
+    free(m->g);
+    free(m->r);
+    free(m->node_of);
+    memset(m, 0, sizeof *m);
+}
+
+/* Whether the paragraph at cp (outside every block's text) is visibly empty:
+ * a spacer, the closing paragraph or the cell of a rule. */
+static int caret_dead_at(LONG cp, LONG *eff)
+{
+    if (eff) *eff = cp;
+    if (g_mcount == 0 || g_welcome_shown || g_raw_line >= 0 || !is_read()) return 0;
+    if (g_pend != -1 && cp == g_pend_cp) return 0;
+    WCHAR *t = prev_text(cp > 0 ? cp - 1 : 0, cp + 1);
+    if (!t) return 0;
+    WCHAR prev = cp > 0 ? t[0] : '\r', c = cp > 0 ? t[1] : t[0];
+    free(t);
+    /* on the end mark of a table row (Right at the end of a code block, say):
+       as if the caret were just below the row */
+    if (c == 0xFFFB) {
+        if (eff) *eff = cp + 2;
+        return 1;
+    }
+    /* on the start mark of a row (Left at the start of a code block) */
+    if (prev == 0xFFF9 || c == 0xFFF9) {
+        LONG e = prev == 0xFFF9 ? cp - 2 : cp - 1;
+        if (eff) *eff = e > 0 ? e : 0;
+        return 1;
+    }
+    int k = marker_for_cp(cp);
+    LONG a, b;
+    if (k >= 0 && blk_range(k, &a, &b) && cp >= g_mcp[k] && cp <= b) return 0;
+    return (c == '\r' || c == 0x07) && prev == '\r';
+}
+
+static int caret_dead(LONG cp) { return caret_dead_at(cp, NULL); }
+
+typedef struct gap_unit {
+    LONG s;
+    int row;
+} gap_unit;
+
+/* Gaps for the top-level blocks a_node + 1 .. b_node - 1 (rules, which have
+ * no marker) and the boundaries around them, in the dead run `u`. */
+static void gap_close_run(gap_map *m, int a_node, int b_node, const gap_unit *u, int nu, LONG b, int prev_k, int next_k,
+                          const WCHAR *t, LONG n, const int *ne, const int *first_k, const int *last_k)
+{
+    if (m->nr == m->rcap) {
+        int cap = m->rcap ? m->rcap * 2 : 32;
+        gap_run *nr = (gap_run *)realloc(m->r, (size_t)cap * sizeof *nr);
+        if (!nr) return;
+        m->r = nr;
+        m->rcap = cap;
+    }
+    gap_run *r = &m->r[m->nr++];
+    r->a = nu ? u[0].s : b;
+    r->b = b;
+    r->prev_k = prev_k;
+    r->next_k = next_k;
+    r->g0 = r->g1 = m->ng;
+    if (b_node <= a_node) return; /* inside one block (a list with a code block, say) */
+    int rows = 0;
+    for (int i = 0; i < nu; i++) rows += u[i].row;
+    int extra = rows - (b_node - a_node - 1); /* rows that belong to the block before (a heading's rule) */
+    if (extra < 0) extra = 0;
+    int nodes = m->nodes;
+    for (int j = 0; j < b_node - a_node; j++) {
+        if (m->ng == m->gcap) {
+            int cap = m->gcap ? m->gcap * 2 : 32;
+            gap_t *ng = (gap_t *)realloc(m->g, (size_t)cap * sizeof *ng);
+            if (!ng) return;
+            m->g = ng;
+            m->gcap = cap;
+        }
+        gap_t *g = &m->g[m->ng];
+        int x = a_node + j;
+        g->after = x;
+        g->line = x >= 0 ? ne[x] + 1 : 0;
+        int skip = j + extra, seen = 0, found = 0;
+        for (int i = 0; i < nu; i++) {
+            if (u[i].row) {
+                seen++;
+                continue;
+            }
+            if (seen >= skip) {
+                g->cp = u[i].s;
+                g->before = 0;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) { /* no spacer: in front of the next block's own paragraph */
+            g->cp = b;
+            g->before = 1;
+            found = b < n && t[b] != 0xFFF9;
+        }
+        int prev_text_end = x >= 0 && last_k[x] >= 0 && is_textual(last_k[x]);
+        int next_text_start = x + 1 < nodes && first_k[x + 1] >= 0 && is_textual(first_k[x + 1]);
+        int at_start = x < 0, at_end = x + 1 >= nodes;
+        g->ok = found && !(at_start && at_end) &&
+                ((at_start && !next_text_start) || (at_end && !prev_text_end) || (!prev_text_end && !next_text_start));
+        m->ng++;
+        r = &m->r[m->nr - 1];
+        r->g1 = m->ng;
+    }
+}
+
+/* Maps the gaps of the document shown in the Read view. Returns 0 when there
+ * is nothing to map (welcome page, empty document, a block open as source). */
+static int gap_build(gap_map *m)
+{
+    memset(m, 0, sizeof *m);
+    if (g_mcount == 0 || g_welcome_shown || g_raw_line >= 0) return 0;
+    int len = 0;
+    char *text = editor_utf8(&len);
+    if (!text) return 0;
+    md_node *doc = md_parse(text, (size_t)len);
+    int lines = md_line_count(text, (size_t)len);
+    int n = 0;
+    for (const md_node *c = doc->first; c; c = c->next) n++;
+    int *nl = (int *)calloc((size_t)n + 1, sizeof(int));
+    int *ne = (int *)calloc((size_t)n + 1, sizeof(int));
+    int *first_k = (int *)calloc((size_t)n + 1, sizeof(int));
+    int *last_k = (int *)calloc((size_t)n + 1, sizeof(int));
+    m->node_of = (int *)calloc((size_t)g_mcount + 1, sizeof(int));
+    LONG tn = prev_len();
+    WCHAR *t = prev_text(0, tn + 1); /* with the closing paragraph mark, which the length leaves out */
+    gap_unit *u = (gap_unit *)malloc(((size_t)tn + 2) * sizeof *u);
+    int ok = n > 0 && nl && ne && first_k && last_k && m->node_of && t && u;
+    if (ok) {
+        int i = 0;
+        for (const md_node *c = doc->first; c; c = c->next, i++) {
+            nl[i] = c->line;
+            int cl = (c->next ? c->next->line : lines) - 1;
+            while (cl > c->line && line_blank(text, (size_t)len, cl)) cl--;
+            ne[i] = cl;
+            first_k[i] = last_k[i] = -1;
+        }
+        m->nodes = n;
+        for (int k = 0, x = 0; k < g_mcount; k++) {
+            if (x > 0 && nl[x] > g_mline[k]) x = 0;
+            while (x + 1 < n && nl[x + 1] <= g_mline[k]) x++;
+            m->node_of[k] = x;
+            if (first_k[x] < 0) first_k[x] = k;
+            last_k[x] = k;
+        }
+        tn = (LONG)wcslen(t);
+        int nu = 0, cur = -1, prev_k = -1, next_marker = 0;
+        LONG p = 0;
+        while (p < tn) {
+            LONG s = p;
+            int row = 0;
+            if (t[p] == 0xFFF9) { /* a table row: up to its end mark and paragraph */
+                row = 1;
+                int depth = 0;
+                while (p < tn) {
+                    if (t[p] == 0xFFF9) depth++;
+                    else if (t[p] == 0xFFFB && --depth == 0) {
+                        p++;
+                        if (p < tn && t[p] == '\r') p++;
+                        break;
+                    }
+                    p++;
+                }
+            } else {
+                while (p < tn && t[p] != '\r') p++;
+                if (p < tn) p++;
+            }
+            int content = 0, first = -1, last = -1;
+            for (LONG i2 = s; i2 < p; i2++) {
+                WCHAR c = t[i2];
+                if (c == MD_RTF_BLOCK_MARKER) {
+                    content = 1;
+                    while (next_marker < g_mcount && g_mcp[next_marker] < i2) next_marker++;
+                    if (next_marker < g_mcount && g_mcp[next_marker] == i2) {
+                        if (first < 0) first = next_marker;
+                        last = next_marker;
+                    }
+                } else if (c != '\r' && c != 0x07 && c != 0xFFF9 && c != 0xFFFB) {
+                    content = 1;
+                }
+            }
+            if (!content) {
+                u[nu].s = s;
+                u[nu].row = row;
+                nu++;
+                continue;
+            }
+            int node = first >= 0 ? m->node_of[first] : (cur >= 0 ? cur : 0);
+            if (node != cur || nu > 0) {
+                gap_close_run(m, cur, node > cur ? node : cur, u, nu, s, prev_k, first >= 0 ? first : -1, t, tn, ne,
+                              first_k, last_k);
+                if (node < cur) node = cur;
+            }
+            nu = 0;
+            cur = node;
+            if (last >= 0) prev_k = last;
+        }
+        gap_close_run(m, cur, n, u, nu, tn, prev_k, -1, t, tn, ne, first_k, last_k);
+    }
+    free(u);
+    free(t);
+    free(nl);
+    free(ne);
+    free(first_k);
+    free(last_k);
+    md_free(doc);
+    free(text);
+    if (!ok) gap_free(m);
+    return ok;
+}
+
+/* Puts the empty paragraph of gap g on screen and the caret into it. */
+static void gap_open(const gap_t *g)
+{
+    LONG cp = g->cp;
+    g_making_pend = 1;
+    set_sel(g_prev, cp, cp);
+    SendMessageW(g_prev, EM_REPLACESEL, FALSE, (LPARAM)L"\r");
+    for (int j = 0; j < g_mcount; j++)
+        if (g_mcp[j] >= cp) g_mcp[j]++;
+    LONG c = g->before ? cp : cp + 1;
+    /* the paragraph mark sets the height of an empty line: body text size */
+    set_sel(g_prev, c, c + 1);
+    body_char_format();
+    set_sel(g_prev, c, c);
+    set_body_format();
+    g_making_pend = 0;
+    g_pend = -3;
+    g_pend_cp = c;
+    g_pend_line = g->line;
+    g_pend_ins = cp;
+    g_pend_stale = 0;
+    SendMessageW(g_prev, EM_SCROLLCARET, 0, 0);
+}
+
+/* Removes a gap paragraph that was left empty: the view is rendered again,
+ * with the selection where it was. */
+static void pend_discard(void)
+{
+    if (!g_pend_stale) return;
+    g_pend_stale = 0;
+    CHARRANGE cr = get_sel(g_prev);
+    LONG a = cr.cpMin > g_pend_ins ? cr.cpMin - 1 : cr.cpMin, b = cr.cpMax > g_pend_ins ? cr.cpMax - 1 : cr.cpMax;
+    POINT pos;
+    SendMessageW(g_prev, EM_GETSCROLLPOS, 0, (LPARAM)&pos);
+    int frozen = freeze(g_prev);
+    g_hold_redraw = 1;
+    g_gap_busy = 1;
+    render_preview();
+    set_sel(g_prev, a, b);
+    g_gap_busy = 0;
+    g_hold_redraw = 0;
+    SendMessageW(g_prev, EM_SETSCROLLPOS, 0, (LPARAM)&pos);
+    thaw(g_prev, frozen);
+}
+
+/* Index of the run that holds cp, or -1. */
+static int gap_run_at(const gap_map *m, LONG cp)
+{
+    for (int i = 0; i < m->nr; i++)
+        if (cp >= m->r[i].a && (cp < m->r[i].b || (i == m->nr - 1 && cp <= m->r[i].b))) return i;
+    return -1;
+}
+
+/* The caret sits between blocks (it was clicked there, or moved there in
+ * direction dir): open the gap there, or move the caret back to text. */
+static void gap_resolve_ex(int dir, int may_open)
+{
+    if (!is_read() || g_raw_line >= 0 || g_rendering || g_welcome_shown) return;
+    pend_discard();
+    CHARRANGE cr = get_sel(g_prev);
+    LONG cp;
+    if (cr.cpMin != cr.cpMax || !caret_dead_at(cr.cpMin, &cp)) return;
+    wys_flush();
+    gap_map m;
+    if (!gap_build(&m)) return;
+    int ri = gap_run_at(&m, cp);
+    if (ri >= 0) {
+        const gap_run *r = &m.r[ri];
+        int best = -1;
+        for (int i = r->g0; i < r->g1 && may_open; i++) {
+            if (!m.g[i].ok) continue;
+            if (dir > 0) {
+                best = i;
+                break;
+            }
+            if (dir < 0 || best < 0 || labs(m.g[i].cp - cp) < labs(m.g[best].cp - cp)) best = i;
+        }
+        if (best >= 0) {
+            gap_open(&m.g[best]);
+        } else {
+            /* back to the nearest text: forward for Down/Right, else back */
+            int k = dir > 0 ? (r->next_k >= 0 ? r->next_k : r->prev_k) : (r->prev_k >= 0 ? r->prev_k : r->next_k);
+            LONG a, b;
+            if (k >= 0 && blk_range(k, &a, &b)) {
+                LONG to = k == r->next_k ? a : b;
+                /* the end of a table row is its row mark: into the last cell */
+                if (to == b && g_blk[k].kind == BK_ROW && b > a) {
+                    WCHAR *c = prev_text(b - 1, b);
+                    if (c && c[0] == 0x07) to = b - 1;
+                    free(c);
+                }
+                g_gap_busy = 1;
+                set_sel(g_prev, to, to);
+                g_gap_busy = 0;
+            }
+        }
+    }
+    gap_free(&m);
+}
+
+static void gap_resolve(int dir) { gap_resolve_ex(dir, 1); }
+
+/* Leaving a block that is open as Markdown source past the document edge or
+ * towards a block without text: the region closes and the gap after
+ * (dir > 0) or before it opens when it fits (always with force). Returns 0
+ * with the region closed when it does not fit. */
+static int raw_gap(int dir, int force)
+{
+    int line = g_raw_line;
+    POINT none = {0, 0};
+    raw_open(-1, 0, none);
+    int k = -1;
+    for (int j = 0; j < g_mcount; j++)
+        if (g_mline[j] == line) {
+            k = j;
+            break;
+        }
+    if (k < 0) return 0;
+    g_gap_busy = 1;
+    set_sel(g_prev, g_mcp[k] + 1, g_mcp[k] + 1);
+    g_gap_busy = 0;
+    return gap_edge(dir, force);
+}
+
+/* The caret key crossed from one top-level block straight into another
+ * (two pictures, say): the first fitting gap between them opens instead. */
+static int gap_cross(LONG from, int dir)
+{
+    CHARRANGE cr = get_sel(g_prev);
+    LONG to = cr.cpMin;
+    if (cr.cpMin != cr.cpMax || to == from || g_pend != -1 || caret_dead(to)) return 0;
+    int ka = marker_for_cp(from), kb = marker_for_cp(to);
+    if (ka < 0 || kb < 0 || ka == kb || (is_textual(ka) && is_textual(kb))) return 0;
+    wys_flush();
+    gap_map m;
+    if (!gap_build(&m)) return 0;
+    int xa = m.node_of[ka], xb = m.node_of[kb], done = 0;
+    if (xa != xb && (dir > 0) == (xb > xa)) {
+        int lo = xa < xb ? xa : xb, hi = xa < xb ? xb : xa, pick = -1;
+        for (int i = 0; i < m.ng; i++)
+            if (m.g[i].ok && m.g[i].after >= lo && m.g[i].after < hi && (dir < 0 || pick < 0)) pick = i;
+        if (pick >= 0) {
+            gap_open(&m.g[pick]);
+            done = 1;
+        }
+    }
+    gap_free(&m);
+    return done;
+}
+
+/* The caret could not move on (the first or last block, say): the gap after
+ * (dir > 0) or before (dir < 0) the top-level block at the caret. With force,
+ * the gap is opened even when the blocks around it are text (Ctrl+Enter). */
+static int gap_edge(int dir, int force)
+{
+    CHARRANGE cr = get_sel(g_prev);
+    int k = marker_for_cp(cr.cpMin);
+    if (k < 0) return 0;
+    wys_flush();
+    gap_map m;
+    if (!gap_build(&m)) return 0;
+    int x = m.node_of[k], want = dir > 0 ? x : x - 1, done = 0;
+    for (int i = 0; i < m.ng; i++)
+        if (m.g[i].after == want && (m.g[i].ok || force)) {
+            gap_open(&m.g[i]);
+            done = 1;
+            break;
+        }
+    gap_free(&m);
+    return done;
 }
 
 /* Is the whole document selected (Ctrl+A, or a selection from the first block
@@ -3225,6 +3817,15 @@ static int wys_delete(WPARAM key)
     int k2, k = edit_target(&sa, &sb, &k2);
     if (g_pend != -1 && sa == sb && sa == g_pend_cp) {
         if (g_pend == -2) return 1; /* empty document: nothing to delete */
+        if (g_pend == -3) { /* the empty gap paragraph goes; the caret goes back to text */
+            g_pend = -1;
+            g_pend_stale = 1;
+            g_gap_busy = 1;
+            pend_discard();
+            g_gap_busy = 0;
+            gap_resolve_ex(key == VK_BACK ? -1 : 1, 0);
+            return 1;
+        }
         if (key == VK_BACK) { /* drop the empty paragraph again */
             set_sel(g_prev, sa - 1, sa);
             native_replace(L"", -1);
@@ -3293,10 +3894,61 @@ static char *clipboard_utf8(void)
     return out;
 }
 
+static void wys_paste_md(char *md);
+
 /* Pasted text is read as Markdown, so pasting "**x**" gives bold x. */
 static void wys_paste(void)
 {
+    if (paste_html_read()) return; /* HTML from a web page or a word processor */
     char *md = clipboard_utf8();
+    if (md) wys_paste_md(md);
+}
+
+/* Paste as plain text: the clipboard text is escaped so that it stays plain
+ * (no Markdown is read from it); every line becomes a paragraph of its own.
+ * The Edit view holds plain text anyway. */
+static void cmd_paste_plain(void)
+{
+    if (!is_read()) {
+        SendMessageW(g_edit, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+        return;
+    }
+    if (g_raw_line >= 0) {
+        if (raw_edit_allowed(0)) SendMessageW(g_prev, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+        return;
+    }
+    char *text = clipboard_utf8();
+    if (!text) return;
+    mdbuf o;
+    mdbuf_init(&o);
+    int lines = 0;
+    for (char *p = text; *p;) {
+        char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        size_t s = 0;
+        while (s < n && (p[s] == ' ' || p[s] == '\t')) s++;
+        if (n > s) {
+            WCHAR *w = util_utf8_to_wide(p + s, (int)(n - s));
+            if (w) {
+                runvec rv = {0};
+                rv_push(&rv, w, (int)wcslen(w), 0, NULL);
+                if (lines++) mdbuf_puts(&o, "\n\n");
+                md_write_inline(rv.v, rv.n, 0, NULL, 1, &o);
+                rv_free(&rv);
+                free(w);
+            }
+        }
+        p = e ? e + 1 : p + n;
+    }
+    free(text);
+    char *md = o.data ? o.data : NULL;
+    if (md && *md) wys_paste_md(_strdup(md));
+    mdbuf_free(&o);
+}
+
+/* Inserts Markdown at the selection of the Read view (takes md). */
+static void wys_paste_md(char *md)
+{
     if (!md) return;
     if (all_selected()) {
         op_replace_all(md, 1);
@@ -3344,9 +3996,21 @@ static void wys_char(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (g_pend != -1 && sa == sb && sa == g_pend_cp) {
         op_pending_type(u, 0);
+        if (w == '/') { /* "/" starting a new paragraph: the slash menu */
+            CHARRANGE cr = get_sel(g_prev);
+            if (cr.cpMin > 0) slash_open(g_prev, cr.cpMin - 1);
+        }
         return;
     }
     if (k < 0) return;
+    if (w == '/' && sa == sb && is_textual(k) && g_blk[k].kind == BK_PARA) {
+        LONG a, b;
+        if (blk_range(k, &a, &b) && a == b) { /* an empty paragraph */
+            native_edit(h, m, w, l, k);
+            slash_open(g_prev, sa);
+            return;
+        }
+    }
     if (k2 != k || (sa != sb && k2 < 0)) {
         wys_flush();
         k = edit_target(&sa, &sb, &k2);
@@ -3366,6 +4030,7 @@ static void wys_char(HWND h, UINT m, WPARAM w, LPARAM l)
 static void wys_tab(int back)
 {
     CHARRANGE cr = get_sel(g_prev);
+    if (g_pend != -1 && cr.cpMin == cr.cpMax && cr.cpMin == g_pend_cp) return;
     int k = marker_for_cp(cr.cpMin);
     LONG a, b;
     if (k < 0 || g_blk[k].kind != BK_ROW || !blk_range(k, &a, &b)) {
@@ -3411,13 +4076,19 @@ static void wys_selchange(void)
 {
     if (g_rendering || g_raw_line >= 0) return;
     CHARRANGE cr = get_sel(g_prev);
-    /* Below the last block there is only the thin closing paragraph of the
-       rendered document; a click there (or Ctrl+End) would leave a tiny caret
-       in it, so the caret goes to the end of the last block instead. */
-    LONG la, lb;
-    int in_pend = g_making_pend || (g_pend != -1 && cr.cpMin == g_pend_cp);    if (!in_pend && cr.cpMin == cr.cpMax && g_mcount > 0 && blk_range(g_mcount - 1, &la, &lb) && cr.cpMin > lb) {
-        set_sel(g_prev, lb, lb);
-        return;
+    int in_pend = g_making_pend || (g_pend != -1 && cr.cpMin == g_pend_cp);
+    if (g_pend == -3 && !in_pend) { /* an empty gap paragraph was left: it goes away */
+        g_pend = -1;
+        g_pend_stale = 1;
+    }
+    /* Between blocks (and below the last one) there are only thin spacer
+       paragraphs; a click there or a caret key that lands there would leave a
+       tiny caret in one. Once the mouse button is up, gap_resolve() opens a
+       new paragraph there or puts the caret back on text. */
+    if (!in_pend && !g_gap_busy && !g_gap_posted && cr.cpMin == cr.cpMax && g_mcount > 0 &&
+        (g_pend_stale || caret_dead(cr.cpMin)) && GetKeyState(VK_LBUTTON) >= 0) {
+        g_gap_posted = 1;
+        PostMessageW(g_main, WM_APP_GAP, 0, 0);
     }
     if (g_pend >= 0 && cr.cpMin != g_pend_cp) g_pend = -1;
     if (g_pend == -2 && cr.cpMin != g_pend_cp) g_pend_cp = cr.cpMin; /* empty document: anywhere */
@@ -3546,6 +4217,7 @@ static void after_load(void)
     if (g_bulk_open) return;
     update_title();
     tree_sync(0);
+    outline_rebuild();
     update_word_count();
     if (is_read()) {
         render_preview();
@@ -3666,20 +4338,15 @@ static void path_with_ext(WCHAR *out, const WCHAR *ext)
     wcscat(out, ext);
 }
 
-/* Prints the document, always in the light theme, to the "Microsoft Print
- * to PDF" printer that ships with Windows 10 and 11, writing straight to
- * path. A hidden RichEdit control lays the pages out (EM_FORMATRANGE). */
-static int export_pdf(const WCHAR *path)
+/* Prints the document on printer DC pdc, always in the light theme, with
+ * 0.75 inch margins: a hidden RichEdit control lays the pages out
+ * (EM_FORMATRANGE). output (or NULL) is the file the driver writes to.
+ * Only the pages in ranges are printed (all of them when nranges is 0),
+ * copies times, collated or page by page. Returns 1 on success. */
+static int print_document(HDC pdc, const WCHAR *output, const PRINTPAGERANGE *ranges, int nranges, int copies,
+                          int collate)
 {
-    HDC pdc = CreateDCW(L"WINSPOOL", L"Microsoft Print to PDF", NULL, NULL);
-    if (!pdc) {
-        MessageBoxW(g_main,
-                    L"Domdly saves PDF files through the \"Microsoft Print to PDF\" printer, which is not installed.\n\n"
-                    L"Add it in Settings > Bluetooth & devices > Printers & scanners, or in "
-                    L"Windows Features (\"Microsoft Print to PDF\"), then try again.",
-                    L"Domdly", MB_ICONWARNING | MB_OK);
-        return 0;
-    }
+    if (copies < 1) copies = 1;
     int dpx = GetDeviceCaps(pdc, LOGPIXELSX), dpy = GetDeviceCaps(pdc, LOGPIXELSY);
     long page_w = MulDiv(GetDeviceCaps(pdc, PHYSICALWIDTH), 1440, dpx);
     long page_h = MulDiv(GetDeviceCaps(pdc, PHYSICALHEIGHT), 1440, dpy);
@@ -3689,10 +4356,7 @@ static int export_pdf(const WCHAR *path)
 
     int len = 0;
     char *text = editor_utf8(&len);
-    if (!text) {
-        DeleteDC(pdc);
-        return 0;
-    }
+    if (!text) return 0;
     md_node *doc = md_parse(text, (size_t)len);
     md_expand_html(doc);
     free(text);
@@ -3724,7 +4388,7 @@ static int export_pdf(const WCHAR *path)
         memset(&di, 0, sizeof di);
         di.cbSize = sizeof di;
         di.lpszDocName = title;
-        di.lpszOutput = path;
+        di.lpszOutput = output;
         if (StartDocW(pdc, &di) > 0) {
             FORMATRANGE fr;
             memset(&fr, 0, sizeof fr);
@@ -3738,28 +4402,65 @@ static int export_pdf(const WCHAR *path)
             fr.rc.bottom = page_h - margin - off_y;
             GETTEXTLENGTHEX gl = {GTL_NUMCHARS, 1200};
             LONG total = (LONG)SendMessageW(re, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0);
-            LONG cp = 0;
             ok = 1;
-            int pages = 0;
-            do {
-                if (StartPage(pdc) <= 0) {
-                    ok = 0;
-                    break;
-                }
-                fr.chrg.cpMin = cp;
-                fr.chrg.cpMax = -1;
-                LONG next = (LONG)SendMessageW(re, EM_FORMATRANGE, TRUE, (LPARAM)&fr);
-                EndPage(pdc);
-                if (next <= cp) break; /* nothing more fits: stop rather than loop */
-                cp = next;
-            } while (cp < total && ++pages < 2000);
-            SendMessageW(re, EM_FORMATRANGE, FALSE, 0);
-            if (ok) EndDoc(pdc);
-            else AbortDoc(pdc);
+            int printed = 0;
+            /* collated: the whole document once per copy; else each page copies times */
+            for (int pass = 0; pass < (collate ? copies : 1) && ok; pass++) {
+                LONG cp = 0;
+                int page = 1;
+                do {
+                    int wanted = nranges == 0;
+                    for (int i = 0; i < nranges && !wanted; i++)
+                        wanted = (DWORD)page >= ranges[i].nFromPage && (DWORD)page <= ranges[i].nToPage;
+                    fr.chrg.cpMin = cp;
+                    fr.chrg.cpMax = -1;
+                    LONG next = cp;
+                    if (wanted) {
+                        for (int c = 0; c < (collate ? 1 : copies); c++) {
+                            if (StartPage(pdc) <= 0) {
+                                ok = 0;
+                                break;
+                            }
+                            next = (LONG)SendMessageW(re, EM_FORMATRANGE, TRUE, (LPARAM)&fr);
+                            EndPage(pdc);
+                            printed++;
+                        }
+                    } else { /* only measured: where the next page starts */
+                        next = (LONG)SendMessageW(re, EM_FORMATRANGE, FALSE, (LPARAM)&fr);
+                    }
+                    if (!ok || next <= cp) break; /* nothing more fits: stop rather than loop */
+                    cp = next;
+                } while (cp < total && ++page < 2000);
+                SendMessageW(re, EM_FORMATRANGE, FALSE, 0);
+            }
+            if (ok && !printed) { /* the range held no page: an empty document is not sent */
+                AbortDoc(pdc);
+            } else if (ok) {
+                EndDoc(pdc);
+            } else {
+                AbortDoc(pdc);
+            }
         }
         DestroyWindow(re);
     }
     mdbuf_free(&rtf);
+    return ok;
+}
+
+/* Prints, always in the light theme, to the "Microsoft Print to PDF"
+ * printer that ships with Windows 10 and 11, writing straight to path. */
+static int export_pdf(const WCHAR *path)
+{
+    HDC pdc = CreateDCW(L"WINSPOOL", L"Microsoft Print to PDF", NULL, NULL);
+    if (!pdc) {
+        MessageBoxW(g_main,
+                    L"Domdly saves PDF files through the \"Microsoft Print to PDF\" printer, which is not installed.\n\n"
+                    L"Add it in Settings > Bluetooth & devices > Printers & scanners, or in "
+                    L"Windows Features (\"Microsoft Print to PDF\"), then try again.",
+                    L"Domdly", MB_ICONWARNING | MB_OK);
+        return 0;
+    }
+    int ok = print_document(pdc, path, NULL, 0, 1, 1);
     DeleteDC(pdc);
     if (!ok) {
         WCHAR msg[DOMDLY_PATH_MAX + 64];
@@ -3769,7 +4470,52 @@ static int export_pdf(const WCHAR *path)
     return ok;
 }
 
+/* File > Print: the standard print dialog (printer, pages, copies), then
+ * the same pages as a PDF export. */
+static void cmd_print(void)
+{
+    sync_raw(0);
+    wys_flush();
+    PRINTPAGERANGE ranges[16];
+    memset(ranges, 0, sizeof ranges);
+    PRINTDLGEXW pd;
+    memset(&pd, 0, sizeof pd);
+    pd.lStructSize = sizeof pd;
+    pd.hwndOwner = g_main;
+    pd.Flags = PD_RETURNDC | PD_USEDEVMODECOPIESANDCOLLATE | PD_NOSELECTION | PD_NOCURRENTPAGE | PD_COLLATE;
+    pd.nPageRanges = 0;
+    pd.nMaxPageRanges = 16;
+    pd.lpPageRanges = ranges;
+    pd.nMinPage = 1;
+    pd.nMaxPage = 9999;
+    pd.nCopies = 1;
+    pd.nStartPage = START_PAGE_GENERAL;
+    HRESULT hr = PrintDlgExW(&pd);
+    if (FAILED(hr)) {
+        WCHAR msg[128];
+        swprintf(msg, 128, L"The print dialog could not be opened (error 0x%08lX, %lu).", (unsigned long)hr,
+                 (unsigned long)CommDlgExtendedError());
+        MessageBoxW(g_main, msg, L"Domdly", MB_ICONERROR | MB_OK);
+    }
+    if (SUCCEEDED(hr) && pd.dwResultAction == PD_RESULT_PRINT && pd.hDC) {
+        int nr = (pd.Flags & PD_PAGENUMS) ? (int)pd.nPageRanges : 0;
+        /* with PD_USEDEVMODECOPIESANDCOLLATE the driver makes the copies when it
+           can; nCopies is then 1, otherwise Domdly prints them itself */
+        int ok = print_document(pd.hDC, NULL, ranges, nr, (int)pd.nCopies, (pd.Flags & PD_COLLATE) != 0);
+        if (!ok) MessageBoxW(g_main, L"The document could not be printed.", L"Domdly", MB_ICONERROR | MB_OK);
+        else {
+            swprintf(g_status, 256, L"Sent to the printer");
+            InvalidateRect(g_main, &g_rc_bottom, FALSE);
+        }
+    }
+    if (pd.hDC) DeleteDC(pd.hDC);
+    if (pd.hDevMode) GlobalFree(pd.hDevMode);
+    if (pd.hDevNames) GlobalFree(pd.hDevNames);
+}
+
 static void export_html_to(const WCHAR *path);
+static int write_doc(HWND edit, const WCHAR *path, int crlf, text_encoding enc);
+static void rec_delete(int i);
 
 static int save_file(int save_as)
 {
@@ -3800,8 +4546,36 @@ static int save_file(int save_as)
     } else {
         wcscpy(path, g_path);
     }
+    if (!write_doc(g_edit, path, g_crlf, g_enc)) {
+        WCHAR msg[DOMDLY_PATH_MAX + 64];
+        swprintf(msg, DOMDLY_PATH_MAX + 64, L"Could not save\n%s", path);
+        MessageBoxW(g_main, msg, L"Domdly", MB_ICONERROR | MB_OK);
+        return 0;
+    }
+    int path_changed = !g_has_path || wcscmp(path, g_path) != 0;
+    wcscpy(g_path, path);
+    g_has_path = 1;
+    if (g_enc != ENC_UTF8_BOM) g_enc = ENC_UTF8;
+    SendMessageW(g_edit, EM_SETMODIFY, FALSE, 0);
+    rec_delete(g_cur); /* saved: no recovery copy needed any more */
+    settings_add_recent(&S, path);
+    settings_save(&S);
+    update_title();
+    update_status();
+    if (path_changed) {
+        g_preview_dirty = 1; /* relative images now resolve */
+        if (is_read()) render_preview();
+    }
+    tree_sync(1); /* a new file appears in the sidebar */
+    return 1;
+}
+
+/* Writes the text of an editor control to path with the document's line
+ * endings and byte order mark. Returns 1 on success. */
+static int write_doc(HWND edit, const WCHAR *path, int crlf, text_encoding enc)
+{
     int n = 0;
-    WCHAR *w = control_text(g_edit, &n);
+    WCHAR *w = control_text(edit, &n);
     if (!w) return 0;
     /* RichEdit uses CR internally; restore the document's line endings. */
     size_t cr = 0;
@@ -3815,7 +4589,7 @@ static int save_file(int save_as)
     size_t k = 0;
     for (int i = 0; i < n; i++) {
         if (w[i] == '\r') {
-            if (g_crlf) out[k++] = '\r';
+            if (crlf) out[k++] = '\r';
             out[k++] = '\n';
         } else {
             out[k++] = w[i];
@@ -3830,7 +4604,7 @@ static int save_file(int save_as)
     char *data = u;
     size_t dlen = (size_t)ulen;
     char *withbom = NULL;
-    if (g_enc == ENC_UTF8_BOM) {
+    if (enc == ENC_UTF8_BOM) {
         withbom = (char *)malloc(dlen + 3);
         if (withbom) {
             memcpy(withbom, "\xEF\xBB\xBF", 3);
@@ -3842,27 +4616,7 @@ static int save_file(int save_as)
     int ok = util_write_file_atomic(path, data, dlen);
     free(withbom);
     free(u);
-    if (!ok) {
-        WCHAR msg[DOMDLY_PATH_MAX + 64];
-        swprintf(msg, DOMDLY_PATH_MAX + 64, L"Could not save\n%s", path);
-        MessageBoxW(g_main, msg, L"Domdly", MB_ICONERROR | MB_OK);
-        return 0;
-    }
-    int path_changed = !g_has_path || wcscmp(path, g_path) != 0;
-    wcscpy(g_path, path);
-    g_has_path = 1;
-    if (g_enc != ENC_UTF8_BOM) g_enc = ENC_UTF8;
-    SendMessageW(g_edit, EM_SETMODIFY, FALSE, 0);
-    settings_add_recent(&S, path);
-    settings_save(&S);
-    update_title();
-    update_status();
-    if (path_changed) {
-        g_preview_dirty = 1; /* relative images now resolve */
-        if (is_read()) render_preview();
-    }
-    tree_sync(1); /* a new file appears in the sidebar */
-    return 1;
+    return ok;
 }
 
 /* Returns 1 when it is fine to discard the current document. */
@@ -3937,6 +4691,7 @@ static void tab_activate(int i)
     if (i < 0 || i >= g_ntabs) return;
     if (i == g_cur && g_edit == g_tabs[i].edit) return;
     if (g_cur >= 0) wys_flush();
+    slash_close();
     if (g_raw_line >= 0) {
         sync_raw(0);
         raw_reset();
@@ -3968,7 +4723,10 @@ static void tab_activate(int i)
     update_status();
     update_tooltips();
     invalidate_chrome();
-    if (!g_bulk_open) tree_sync(0);
+    if (!g_bulk_open) {
+        tree_sync(0);
+        outline_rebuild();
+    }
     SetFocus(is_read() ? g_prev : g_edit);
 }
 
@@ -3989,6 +4747,7 @@ static int tab_new(void)
     g_tabs[i].edit = e;
     g_tabs[i].tom = tom;
     g_tabs[i].enc = ENC_UTF8;
+    g_tabs[i].rec_id = g_rec_next++;
     tab_activate(i);
     return 1;
 }
@@ -4075,6 +4834,7 @@ static void tab_close(int i)
         return;
     }
     if (!confirm_discard()) return;
+    rec_delete(i); /* saved, or the user chose not to */
     remember_closed();
     if (g_ntabs == 1) {
         reset_document(NULL); /* the window always keeps one tab */
@@ -4126,6 +4886,289 @@ static void save_session(void)
         if (i == g_cur) S.session_active = S.session_count;
         wcscpy(S.session[S.session_count++], g_tabs[i].path);
     }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Crash recovery and Auto Save. While a document has unsaved changes, a    */
+/* copy is written about two seconds after typing stops to                  */
+/* %LOCALAPPDATA%\Domdly\Recovery\<pid>-<ticks>\doc-<n>.md, with a short     */
+/* header naming the file it belongs to. The window holds a lock file in    */
+/* that folder open (deleted on close, also by Windows when the process     */
+/* dies). A folder without a held lock belongs to a Domdly that ended       */
+/* without closing (a crash or a power cut): the next start takes it over   */
+/* and reopens its documents as unsaved tabs.                               */
+/* ------------------------------------------------------------------------ */
+
+static WCHAR g_rec_dir[DOMDLY_PATH_MAX]; /* this window's folder; empty until the first copy */
+static HANDLE g_rec_lock = INVALID_HANDLE_VALUE;
+static int g_rec_off; /* no recovery (command line conversions) */
+
+static void show_notice(const WCHAR *text)
+{
+    wcsncpy(g_notice, text, 255);
+    g_notice[255] = 0;
+    SetTimer(g_main, TIMER_NOTICE, 8000, NULL);
+    InvalidateRect(g_main, &g_rc_bottom, FALSE);
+}
+
+static int rec_root(WCHAR *out, WCHAR *parent)
+{
+    WCHAR base[DOMDLY_PATH_MAX];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, DOMDLY_PATH_MAX);
+    if (!n || n >= DOMDLY_PATH_MAX - 64) return 0;
+    if (parent) swprintf(parent, DOMDLY_PATH_MAX, L"%s\\Domdly", base);
+    swprintf(out, DOMDLY_PATH_MAX, L"%s\\Domdly\\Recovery", base);
+    return 1;
+}
+
+static int rec_ensure_dir(void)
+{
+    if (g_rec_dir[0]) return 1;
+    WCHAR root[DOMDLY_PATH_MAX], parent[DOMDLY_PATH_MAX], dir[DOMDLY_PATH_MAX], lock[DOMDLY_PATH_MAX];
+    if (!rec_root(root, parent)) return 0;
+    CreateDirectoryW(parent, NULL);
+    CreateDirectoryW(root, NULL);
+    swprintf(dir, DOMDLY_PATH_MAX, L"%s\\%lu-%llu", root, (unsigned long)GetCurrentProcessId(),
+             (unsigned long long)GetTickCount64());
+    if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+    swprintf(lock, DOMDLY_PATH_MAX, L"%s\\lock", dir);
+    g_rec_lock = CreateFileW(lock, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (g_rec_lock == INVALID_HANDLE_VALUE) {
+        RemoveDirectoryW(dir);
+        return 0;
+    }
+    wcscpy(g_rec_dir, dir);
+    return 1;
+}
+
+static void rec_file(unsigned id, WCHAR *out)
+{
+    swprintf(out, DOMDLY_PATH_MAX, L"%s\\doc-%u.md", g_rec_dir, id);
+}
+
+/* Tab i was saved, or closed without saving: its copy goes. */
+static void rec_delete(int i)
+{
+    if (i < 0 || i >= g_ntabs) return;
+    if (g_tabs[i].rec_written && g_rec_dir[0]) {
+        WCHAR f[DOMDLY_PATH_MAX];
+        rec_file(g_tabs[i].rec_id, f);
+        DeleteFileW(f);
+    }
+    g_tabs[i].rec_written = 0;
+    g_tabs[i].rec_dirty = 0;
+}
+
+static void rec_write(int i)
+{
+    doc_tab *t = &g_tabs[i];
+    if (!rec_ensure_dir()) return;
+    int n = 0;
+    WCHAR *w = control_text(t->edit, &n);
+    if (!w) return;
+    for (int j = 0; j < n; j++)
+        if (w[j] == '\r') w[j] = '\n';
+    int ul = 0;
+    char *u = util_wide_to_utf8(w, n, &ul);
+    free(w);
+    if (!u) return;
+    char *p8 = util_wide_to_utf8(t->has_path ? t->path : L"", -1, NULL);
+    mdbuf o;
+    mdbuf_init(&o);
+    mdbuf_printf(&o, "Domdly recovery 1\npath: %s\ncrlf: %d\n\n", p8 ? p8 : "", t->crlf);
+    mdbuf_put(&o, u, (size_t)ul);
+    WCHAR f[DOMDLY_PATH_MAX];
+    rec_file(t->rec_id, f);
+    if (util_write_file_atomic(f, o.data ? o.data : "", o.len)) {
+        t->rec_written = 1;
+        t->rec_dirty = 0;
+    }
+    mdbuf_free(&o);
+    free(p8);
+    free(u);
+}
+
+/* Writes the copies of changed documents and drops those of unchanged ones. */
+static void rec_flush_all(void)
+{
+    if (g_rec_off) return;
+    tab_store();
+    for (int i = 0; i < g_ntabs; i++) {
+        int mod = tab_modified(i);
+        if (mod && (g_tabs[i].rec_dirty || !g_tabs[i].rec_written)) rec_write(i);
+        else if (!mod && g_tabs[i].rec_written) rec_delete(i);
+    }
+}
+
+/* Normal exit: every copy, the lock and the folder go. */
+static void rec_remove_all(void)
+{
+    for (int i = 0; i < g_ntabs; i++) rec_delete(i);
+    if (g_rec_lock != INVALID_HANDLE_VALUE) CloseHandle(g_rec_lock);
+    g_rec_lock = INVALID_HANDLE_VALUE;
+    if (g_rec_dir[0]) RemoveDirectoryW(g_rec_dir);
+    g_rec_dir[0] = 0;
+}
+
+/* Opens one recovered document as an unsaved tab: in the tab that already
+ * shows its file (restored with the last session), or in a new one. */
+static void rec_open_doc(const WCHAR *path, const char *text, int crlf)
+{
+    int at = path[0] ? tab_find(path) : -1;
+    if (at >= 0) tab_activate(at);
+    else if (!tab_is_blank() && !tab_new()) return;
+    if (at < 0) {
+        wcsncpy(g_path, path, DOMDLY_PATH_MAX - 1);
+        g_path[DOMDLY_PATH_MAX - 1] = 0;
+        g_has_path = path[0] != 0;
+        g_enc = ENC_UTF8;
+        g_crlf = crlf;
+    }
+    WCHAR *w = util_utf8_to_wide(text, -1);
+    editor_set_text(w ? w : L"");
+    free(w);
+    SendMessageW(g_edit, EM_SETMODIFY, TRUE, 0); /* still unsaved */
+    tab_store();
+    g_tabs[g_cur].rec_dirty = 1;
+}
+
+/* Reads one recovery file and opens it. Returns 1 when it held a document. */
+static int rec_open_file(const WCHAR *file)
+{
+    char *data = NULL;
+    size_t len = 0;
+    if (!util_read_file(file, &data, &len)) return 0;
+    int ok = 0;
+    static const char magic[] = "Domdly recovery 1\n";
+    if (len >= sizeof magic - 1 && memcmp(data, magic, sizeof magic - 1) == 0) {
+        char *p = data + sizeof magic - 1, *end = data + len, *path = "", *body = NULL;
+        int crlf = 0;
+        while (p < end) { /* "key: value" lines up to an empty line */
+            char *nl = memchr(p, '\n', (size_t)(end - p));
+            if (!nl) break;
+            *nl = 0;
+            if (nl == p) {
+                body = nl + 1;
+                break;
+            }
+            if (strncmp(p, "path: ", 6) == 0) path = p + 6;
+            else if (strncmp(p, "crlf: ", 6) == 0) crlf = atoi(p + 6) != 0;
+            p = nl + 1;
+        }
+        if (body) {
+            size_t bl = (size_t)(end - body);
+            char *text = (char *)malloc(bl + 1);
+            WCHAR *wpath = util_utf8_to_wide(path, -1);
+            if (text && wpath && wcslen(wpath) < DOMDLY_PATH_MAX) {
+                memcpy(text, body, bl);
+                text[bl] = 0;
+                rec_open_doc(wpath, text, crlf);
+                ok = 1;
+            }
+            free(text);
+            free(wpath);
+        }
+    }
+    free(data);
+    return ok;
+}
+
+/* At start: takes over the folders of Domdly windows that ended without
+ * closing and reopens their documents. Returns how many came back. */
+static int rec_restore(void)
+{
+    WCHAR root[DOMDLY_PATH_MAX], pattern[DOMDLY_PATH_MAX];
+    if (g_rec_off || !rec_root(root, NULL)) return 0;
+    swprintf(pattern, DOMDLY_PATH_MAX, L"%s\\*", root);
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW(pattern, &fd);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    WCHAR **dirs = NULL;
+    int ndirs = 0, cap = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') continue;
+        if (ndirs == cap) {
+            int nc = cap ? cap * 2 : 8;
+            WCHAR **g = (WCHAR **)realloc(dirs, (size_t)nc * sizeof *g);
+            if (!g) break;
+            dirs = g;
+            cap = nc;
+        }
+        if ((dirs[ndirs] = _wcsdup(fd.cFileName)) != NULL) ndirs++;
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    int count = 0;
+    for (int d = 0; d < ndirs; d++) {
+        WCHAR dir[DOMDLY_PATH_MAX], lock[DOMDLY_PATH_MAX], taken[DOMDLY_PATH_MAX];
+        swprintf(dir, DOMDLY_PATH_MAX, L"%s\\%s", root, dirs[d]);
+        swprintf(lock, DOMDLY_PATH_MAX, L"%s\\lock", dir);
+        HANDLE h = CreateFileW(lock, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION) continue; /* a running window */
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        /* claim the folder first, so that two starting windows never both take it */
+        swprintf(taken, DOMDLY_PATH_MAX, L"%s\\taken-%lu-%d", root, (unsigned long)GetCurrentProcessId(), d);
+        if (!MoveFileExW(dir, taken, 0)) continue;
+        swprintf(pattern, DOMDLY_PATH_MAX, L"%s\\doc-*.md", taken);
+        f = FindFirstFileW(pattern, &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                WCHAR file[DOMDLY_PATH_MAX];
+                swprintf(file, DOMDLY_PATH_MAX, L"%s\\%s", taken, fd.cFileName);
+                count += rec_open_file(file);
+            } while (FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+        rec_flush_all(); /* this window's own copies first, then the old ones go */
+        swprintf(pattern, DOMDLY_PATH_MAX, L"%s\\*", taken);
+        f = FindFirstFileW(pattern, &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                WCHAR file[DOMDLY_PATH_MAX];
+                swprintf(file, DOMDLY_PATH_MAX, L"%s\\%s", taken, fd.cFileName);
+                DeleteFileW(file);
+            } while (FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+        RemoveDirectoryW(taken);
+    }
+    for (int d = 0; d < ndirs; d++) free(dirs[d]);
+    free(dirs);
+    if (count > 0) {
+        WCHAR msg[96];
+        swprintf(msg, 96, L"Recovered %d unsaved document%s", count, count == 1 ? L"" : L"s");
+        show_notice(msg);
+    }
+    return count;
+}
+
+/* Auto Save: every document that has a file and unsaved changes is saved. */
+static void autosave_all(void)
+{
+    if (!S.auto_save) return;
+    sync_raw(0); /* the Read view's pending edit reaches the source first */
+    tab_store();
+    int failed = -1;
+    for (int i = 0; i < g_ntabs; i++) {
+        doc_tab *t = &g_tabs[i];
+        if (!t->has_path || !SendMessageW(t->edit, EM_GETMODIFY, 0, 0)) continue;
+        if (!write_doc(t->edit, t->path, t->crlf, t->enc)) {
+            failed = i;
+            continue;
+        }
+        SendMessageW(t->edit, EM_SETMODIFY, FALSE, 0);
+        if (t->enc != ENC_UTF8_BOM) t->enc = ENC_UTF8;
+        if (i == g_cur) g_enc = t->enc;
+        rec_delete(i);
+    }
+    if (failed >= 0) {
+        WCHAR msg[DOMDLY_PATH_MAX + 64];
+        swprintf(msg, DOMDLY_PATH_MAX + 64, L"Auto Save could not save %s", util_path_name(g_tabs[failed].path));
+        show_notice(msg);
+    }
+    update_title();
+    invalidate_chrome();
 }
 
 static void cmd_open(void)
@@ -4873,6 +5916,9 @@ static void update_menu(void)
     CheckMenuItem(m, IDM_TOGGLE_TREE, MF_BYCOMMAND | (S.tree_open ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_TOGGLE_FMTBAR, MF_BYCOMMAND | (S.fmt_bar ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_WORDWRAP, MF_BYCOMMAND | (S.word_wrap ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(m, IDM_SPELLCHECK, MF_BYCOMMAND | (S.spell_check ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(m, IDM_AUTOSAVE, MF_BYCOMMAND | (S.auto_save ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(m, IDM_OUTLINE, MF_BYCOMMAND | (S.tree_open && S.side_mode == 1 ? MF_CHECKED : MF_UNCHECKED));
     EnableMenuItem(m, IDM_UNDO, MF_BYCOMMAND | (SendMessageW(g_edit, EM_CANUNDO, 0, 0) ? MF_ENABLED : MF_GRAYED));
     EnableMenuItem(m, IDM_REDO, MF_BYCOMMAND | (SendMessageW(g_edit, EM_CANREDO, 0, 0) ? MF_ENABLED : MF_GRAYED));
     EnableMenuItem(m, IDM_INSTALL, MF_BYCOMMAND | (inst_running_installed() ? MF_GRAYED : MF_ENABLED));
@@ -4945,6 +5991,14 @@ static void set_theme(int theme)
 
 static void on_command(int id)
 {
+    if (id >= IDM_TBL_FIRST && id <= IDM_TBL_LAST) {
+        table_op(id - IDM_TBL_FIRST);
+        return;
+    }
+    if (id >= IDM_SPELL_LANG_FIRST && id <= IDM_SPELL_LANG_LAST) {
+        set_spell_lang(id - IDM_SPELL_LANG_FIRST);
+        return;
+    }
     if (id >= IDM_RECENT_FIRST && id <= IDM_RECENT_LAST) {
         int i = id - IDM_RECENT_FIRST;
         if (i < S.recent_count) {
@@ -4967,7 +6021,7 @@ static void on_command(int id)
             SendMessageW(g_prev, EM_REDO, 0, 0);
             return;
         }
-        if ((id >= IDM_BOLD && id <= IDM_IMAGE) || id == IDM_UNDO || id == IDM_REDO) {
+        if ((id >= IDM_BOLD && id <= IDM_IMAGE && id != IDM_TABLE) || id == IDM_UNDO || id == IDM_REDO) {
             raw_source_cmd(id);
             return;
         }
@@ -4994,17 +6048,29 @@ static void on_command(int id)
     case IDM_SAVEAS: save_file(1); break;
     case IDM_EXPORT_HTML: cmd_export_html(); break;
     case IDM_EXPORT_PDF: cmd_export_pdf(); break;
+    case IDM_PRINT: cmd_print(); break;
+    case IDM_MOVE_UP: cmd_move_block(-1); break;
+    case IDM_MOVE_DOWN: cmd_move_block(1); break;
+    case IDM_SPELL_LANG_AUTO: set_spell_lang(-1); break;
     case IDM_RECENT_CLEAR:
         S.recent_count = 0;
         settings_save(&S);
         break;
     case IDM_EXIT: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
+    case IDM_AUTOSAVE:
+        S.auto_save = !S.auto_save;
+        settings_save(&S);
+        if (S.auto_save) autosave_all();
+        show_notice(S.auto_save ? L"Auto Save is on: documents with a file are saved as you type"
+                                : L"Auto Save is off");
+        break;
 
     case IDM_UNDO: ensure_edit(); SendMessageW(g_edit, EM_UNDO, 0, 0); break;
     case IDM_REDO: ensure_edit(); SendMessageW(g_edit, EM_REDO, 0, 0); break;
     case IDM_CUT: ensure_edit(); SendMessageW(g_edit, WM_CUT, 0, 0); break;
     case IDM_COPY: SendMessageW(find_target(), WM_COPY, 0, 0); break;
     case IDM_PASTE: ensure_edit(); SendMessageW(g_edit, WM_PASTE, 0, 0); break;
+    case IDM_PASTE_PLAIN: cmd_paste_plain(); break;
     case IDM_SELALL: set_sel(find_target(), 0, -1); break;
     case IDM_COPY_HTML: cmd_copy_html(); break;
     case IDM_FIND: open_find(0); break;
@@ -5028,12 +6094,18 @@ static void on_command(int id)
     case IDM_NUMBERED: cmd_line_prefix(PFX_NUMBER, 0); break;
     case IDM_TASK: cmd_line_prefix(PFX_TASK, 0); break;
     case IDM_CODEBLOCK: insert_block(L"```\r", L"\r```\r", L"code"); break;
-    case IDM_TABLE: insert_block(L"| Column 1 | Column 2 |\r| --- | --- |\r| ", L" | Cell |\r", L"Cell"); break;
+    case IDM_TABLE: cmd_table_picker(); break;
     case IDM_HR: insert_block(L"\r---\r", L"", L""); break;
 
     case IDM_VIEW_EDITOR: ensure_edit(); break;
     case IDM_VIEW_PREVIEW: switch_to_read(); break;
-    case IDM_TOGGLE_TREE: tree_toggle(); break;
+    case IDM_TOGGLE_TREE: /* the files; when the outline is showing, the files instead */
+        if (S.tree_open && S.side_mode == 1) set_side_mode(0);
+        else tree_toggle();
+        break;
+    case IDM_OUTLINE: set_side_mode(1); break;
+    case IDM_SIDE_FILES: set_side_mode(0); break;
+    case IDM_SIDE_OUTLINE: set_side_mode(1); break;
     case IDM_TOGGLE_FMTBAR:
         S.fmt_bar = !S.fmt_bar;
         layout();
@@ -5062,6 +6134,12 @@ static void on_command(int id)
         break;
     case IDM_WORDWRAP:
         set_word_wrap(!S.word_wrap);
+        settings_save(&S);
+        break;
+    case IDM_SPELLCHECK:
+        S.spell_check = !S.spell_check;
+        InvalidateRect(g_edit, NULL, TRUE);
+        InvalidateRect(g_prev, NULL, TRUE);
         settings_save(&S);
         break;
     case IDM_ZOOM_IN: set_zoom(S.zoom + 10); break;
@@ -5420,20 +6498,449 @@ static LRESULT CALLBACK drop_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 /* Document controls                                                        */
 /* ------------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------------ */
+/* Spell checking. The Windows spell checker (ISpellChecker) judges words;  */
+/* Domdly draws the red wavy underlines itself after RichEdit has painted,  */
+/* so that code, link addresses, file names and hidden text are left out.   */
+/* (RichEdit's own IMF_SPELLCHECKING draws nothing in a plain Win32 host.)  */
+/* ------------------------------------------------------------------------ */
+
+/* {7AB36653-1796-484B-BDFA-E74F1DB7C1DC} */
+static const CLSID clsid_spell_factory = {0x7AB36653, 0x1796, 0x484B, {0xBD, 0xFA, 0xE7, 0x4F, 0x1D, 0xB7, 0xC1, 0xDC}};
+/* {8E018A9D-2415-4677-BF08-794EA61F94BB} */
+static const IID iid_spell_factory = {0x8E018A9D, 0x2415, 0x4677, {0xBF, 0x08, 0x79, 0x4E, 0xA6, 0x1F, 0x94, 0xBB}};
+
+static ISpellChecker *g_speller;
+static int g_speller_tried;
+
+#define SPELL_CACHE 4096 /* words already judged (a power of two) */
+typedef struct spell_entry {
+    WCHAR *word;
+    unsigned hash;
+    int bad;
+} spell_entry;
+static spell_entry g_spell_cache[SPELL_CACHE];
+static int g_spell_cached;
+
+static void spell_cache_clear(void)
+{
+    for (int i = 0; i < SPELL_CACHE; i++) free(g_spell_cache[i].word);
+    memset(g_spell_cache, 0, sizeof g_spell_cache);
+    g_spell_cached = 0;
+}
+
+static int speller_try(ISpellCheckerFactory *f, const WCHAR *lang)
+{
+    BOOL ok = FALSE;
+    return SUCCEEDED(f->lpVtbl->IsSupported(f, lang, &ok)) && ok &&
+           SUCCEEDED(f->lpVtbl->CreateSpellChecker(f, lang, &g_speller)) && g_speller;
+}
+
+/* The checker for the keyboard language, else the user's language, else
+ * English, else whatever Windows has. NULL when there is none. */
+static ISpellChecker *speller(void)
+{
+    if (g_speller || g_speller_tried) return g_speller;
+    g_speller_tried = 1;
+    ISpellCheckerFactory *f = NULL;
+    if (FAILED(CoCreateInstance(&clsid_spell_factory, NULL, CLSCTX_INPROC_SERVER, &iid_spell_factory, (void **)&f)) || !f)
+        return NULL;
+    WCHAR name[LOCALE_NAME_MAX_LENGTH];
+    if (S.spell_lang[0] && speller_try(f, S.spell_lang)) goto done; /* View > Spell Check Language */
+    LANGID kl = LOWORD((DWORD_PTR)GetKeyboardLayout(0));
+    if (LCIDToLocaleName(MAKELCID(kl, SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0) && speller_try(f, name)) goto done;
+    if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) && speller_try(f, name)) goto done;
+    if (speller_try(f, L"en-US")) goto done;
+    IEnumString *langs = NULL;
+    if (SUCCEEDED(f->lpVtbl->get_SupportedLanguages(f, &langs)) && langs) {
+        LPOLESTR s = NULL;
+        while (!g_speller && langs->lpVtbl->Next(langs, 1, &s, NULL) == S_OK && s) {
+            speller_try(f, s);
+            CoTaskMemFree(s);
+        }
+        langs->lpVtbl->Release(langs);
+    }
+done:
+    f->lpVtbl->Release(f);
+    return g_speller;
+}
+
+/* Whether a word is misspelled (cached). */
+static int spell_bad(const WCHAR *w, int n)
+{
+    ISpellChecker *sc = speller();
+    if (!sc || n < 2 || n > 64) return 0;
+    unsigned h = 2166136261u;
+    for (int i = 0; i < n; i++) h = (h ^ w[i]) * 16777619u;
+    int free_slot = -1;
+    for (int p = 0; p < 32; p++) {
+        spell_entry *e = &g_spell_cache[(h + (unsigned)p) & (SPELL_CACHE - 1)];
+        if (!e->word) {
+            free_slot = (int)((h + (unsigned)p) & (SPELL_CACHE - 1));
+            break;
+        }
+        if (e->hash == h && wcsncmp(e->word, w, (size_t)n) == 0 && e->word[n] == 0) return e->bad;
+    }
+    WCHAR buf[72];
+    memcpy(buf, w, (size_t)n * sizeof(WCHAR));
+    buf[n] = 0;
+    int bad = 0;
+    IEnumSpellingError *errs = NULL;
+    if (SUCCEEDED(sc->lpVtbl->Check(sc, buf, &errs)) && errs) {
+        ISpellingError *e = NULL;
+        if (errs->lpVtbl->Next(errs, &e) == S_OK && e) {
+            bad = 1;
+            e->lpVtbl->Release(e);
+        }
+        errs->lpVtbl->Release(errs);
+    }
+    if (g_spell_cached > SPELL_CACHE * 3 / 4) {
+        spell_cache_clear();
+        free_slot = (int)(h & (SPELL_CACHE - 1));
+    }
+    if (free_slot >= 0) {
+        spell_entry *e = &g_spell_cache[free_slot];
+        e->word = _wcsdup(buf);
+        e->hash = h;
+        e->bad = bad;
+        if (e->word) g_spell_cached++;
+    }
+    return bad;
+}
+
+static int spell_letter(WCHAR c) { return c > 0x7F ? IsCharAlphaW(c) != 0 : (c | 32) >= 'a' && (c | 32) <= 'z'; }
+
+/* Marks the characters of t[0..n) that are not prose: whole tokens that look
+ * like addresses, paths or identifiers, and (Edit view) Markdown code spans,
+ * fenced code, link targets and HTML tags. `fenced` tells whether t starts
+ * inside a fenced code block. */
+static void spell_mark_tokens(const WCHAR *t, LONG n, unsigned char *skip, int markdown, int fenced)
+{
+    LONG i = 0;
+    while (i < n) {
+        while (i < n && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == 0x0B || t[i] == 0xA0)) i++;
+        LONG s = i;
+        while (i < n && !(t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == 0x0B || t[i] == 0xA0)) i++;
+        int code = 0, digits = 0, letters = 0;
+        for (LONG j = s; j < i; j++) {
+            WCHAR c = t[j];
+            if (c == '/' || c == '\\' || c == '_' || c == '@' || c == '=' || c == '#' || c == '{' || c == '}') code = 1;
+            if (c == '.' && j > s && j + 1 < i && iswalnum(t[j - 1]) && iswalnum(t[j + 1])) code = 1;
+            if (c >= '0' && c <= '9') digits = 1;
+            if (spell_letter(c)) letters = 1;
+        }
+        if (code || (digits && letters)) memset(skip + s, 1, (size_t)(i - s));
+    }
+    if (!markdown) return;
+    /* fenced code, line by line; inline code and link targets within a line */
+    LONG ls = 0;
+    int after_blank = 1; /* indented code starts after a blank line (assumed above the visible text) */
+    while (ls < n) {
+        LONG le = ls;
+        while (le < n && t[le] != '\r') le++;
+        LONG k = ls;
+        while (k < le && k - ls < 4 && t[k] == ' ') k++;
+        int fence = k + 2 < le && ((t[k] == '`' && t[k + 1] == '`' && t[k + 2] == '`') ||
+                                   (t[k] == '~' && t[k + 1] == '~' && t[k + 2] == '~'));
+        if (fence || fenced) memset(skip + ls, 1, (size_t)(le - ls));
+        /* indented code: four spaces or a tab after a blank line, not a list item */
+        LONG f = ls;
+        while (f < le && (t[f] == ' ' || t[f] == '\t')) f++;
+        int blank = f >= le;
+        int deep = ls < le && (t[ls] == '\t' || k - ls >= 4);
+        int item = f < le && ((t[f] == '-' || t[f] == '*' || t[f] == '+') && f + 1 < le && t[f + 1] == ' ');
+        if (f < le && iswdigit(t[f])) {
+            LONG d = f;
+            while (d < le && iswdigit(t[d])) d++;
+            item = d < le && (t[d] == '.' || t[d] == ')');
+        }
+        int icode = !fence && !fenced && !blank && deep && !item && after_blank;
+        if (icode) memset(skip + ls, 1, (size_t)(le - ls));
+        after_blank = blank || icode;
+        if (fence) fenced = !fenced;
+        if (!fence && !fenced) {
+            for (LONG j = ls; j < le; j++) {
+                if (t[j] == '`') { /* `code` */
+                    LONG e = j + 1;
+                    while (e < le && t[e] != '`') e++;
+                    if (e < le) {
+                        memset(skip + j, 1, (size_t)(e - j + 1));
+                        j = e;
+                    }
+                } else if (t[j] == ']' && j + 1 < le && t[j + 1] == '(') { /* [text](target) */
+                    LONG e = j + 2;
+                    while (e < le && t[e] != ')') e++;
+                    memset(skip + j, 1, (size_t)(e - j + (e < le)));
+                    j = e;
+                } else if (t[j] == '<' && j + 1 < le && (spell_letter(t[j + 1]) || t[j + 1] == '/')) { /* <tag> */
+                    LONG e = j + 1;
+                    while (e < le && t[e] != '>') e++;
+                    if (e < le) {
+                        memset(skip + j, 1, (size_t)(e - j + 1));
+                        j = e;
+                    }
+                }
+            }
+        }
+        ls = le + 1;
+    }
+}
+
+/* Read view: code (the monospaced font) and hidden text are not prose. */
+static void spell_mark_runs(LONG a, LONG n, unsigned char *skip)
+{
+    ITextDocument2 *d = prev_doc();
+    LONG pos = a, b = a + n;
+    while (d && pos < b) {
+        ITextRange2 *r = NULL;
+        if (FAILED(d->lpVtbl->Range2(d, pos, pos, &r)) || !r) break;
+        long moved = 0, e = pos, hidden = 0;
+        r->lpVtbl->MoveEnd(r, tomCharFormat, 1, &moved);
+        r->lpVtbl->GetEnd(r, &e);
+        ITextFont *f = NULL;
+        BSTR name = NULL;
+        if (SUCCEEDED(r->lpVtbl->GetFont(r, &f)) && f) {
+            f->lpVtbl->GetHidden(f, &hidden);
+            f->lpVtbl->GetName(f, &name);
+            f->lpVtbl->Release(f);
+        }
+        r->lpVtbl->Release(r);
+        if (e <= pos) break;
+        if (e > b) e = b;
+        if (hidden == tomTrue || (name && _wcsicmp(name, g_mono_family) == 0)) memset(skip + (pos - a), 1, (size_t)(e - pos));
+        if (name) SysFreeString(name);
+        pos = e;
+    }
+}
+
+typedef struct spell_hit {
+    LONG cp, len;
+} spell_hit;
+
+/* Misspelled words of control h in [*a, *b) (the visible part when a < 0).
+ * Returns a malloc'd array (count in *count) or NULL. */
+static spell_hit *spell_scan(HWND h, LONG a, LONG b, int *count)
+{
+    *count = 0;
+    if (!speller()) return NULL;
+    int read = h == g_prev;
+    if (read && g_welcome_shown) return NULL;
+    if (a < 0) {
+        RECT fr;
+        SendMessageW(h, EM_GETRECT, 0, (LPARAM)&fr);
+        POINTL tl = {fr.left, fr.top}, br = {fr.right, fr.bottom};
+        a = (LONG)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&tl);
+        b = (LONG)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&br) + 80;
+    }
+    WCHAR *t = NULL, *all = NULL;
+    LONG n = 0;
+    int fenced = 0;
+    if (read) {
+        LONG len = prev_len();
+        if (b > len) b = len;
+        if (a < 0 || b <= a) return NULL;
+        t = prev_text(a, b);
+        n = t ? (LONG)wcslen(t) : 0;
+    } else {
+        int len = 0;
+        all = control_text(h, &len);
+        if (!all) return NULL;
+        if (b > len) b = len;
+        if (a < 0 || b <= a) {
+            free(all);
+            return NULL;
+        }
+        /* start at a line start so that fences and code spans are seen whole,
+           knowing whether that line is inside fenced code */
+        while (a > 0 && all[a - 1] != '\r') a--;
+        for (LONG i = 0; i < a;) {
+            LONG k = i;
+            while (k < a && k - i < 4 && all[k] == ' ') k++;
+            if (k + 2 < a && ((all[k] == '`' && all[k + 1] == '`' && all[k + 2] == '`') ||
+                              (all[k] == '~' && all[k + 1] == '~' && all[k + 2] == '~')))
+                fenced = !fenced;
+            while (i < a && all[i] != '\r') i++;
+            i++;
+        }
+        t = all + a;
+        n = b - a;
+    }
+    if (!t || n <= 0) {
+        if (read) free(t);
+        free(all);
+        return NULL;
+    }
+    unsigned char *skip = (unsigned char *)calloc((size_t)n + 1, 1);
+    spell_hit *hits = NULL;
+    int nh = 0, cap = 0;
+    if (skip) {
+        if (read) spell_mark_runs(a, n, skip);
+        spell_mark_tokens(t, n, skip, !read, fenced);
+        LONG i = 0;
+        while (i < n) {
+            if (!spell_letter(t[i])) {
+                i++;
+                continue;
+            }
+            LONG s = i;
+            while (i < n && (spell_letter(t[i]) ||
+                             ((t[i] == '\'' || t[i] == 0x2019) && i + 1 < n && spell_letter(t[i + 1]))))
+                i++;
+            int touched = 0;
+            for (LONG j = s; j < i && !touched; j++) touched = skip[j];
+            if (s > 0 && (iswalnum(t[s - 1]) || t[s - 1] == '_')) touched = 1; /* part of something longer */
+            if (i < n && (iswdigit(t[i]) || t[i] == '_')) touched = 1;
+            if (touched || !spell_bad(t + s, (int)(i - s))) continue;
+            if (nh == cap) {
+                int nc = cap ? cap * 2 : 32;
+                spell_hit *g = (spell_hit *)realloc(hits, (size_t)nc * sizeof *g);
+                if (!g) break;
+                hits = g;
+                cap = nc;
+            }
+            hits[nh].cp = a + s;
+            hits[nh].len = i - s;
+            nh++;
+        }
+    }
+    free(skip);
+    if (read) free(t);
+    free(all);
+    *count = nh;
+    return hits;
+}
+
+/* Text Object Model range of control h. */
+static ITextRange *spell_range(HWND h, LONG a, LONG b)
+{
+    ITextRange *r = NULL;
+    if (h == g_prev) {
+        ITextDocument2 *d = prev_doc();
+        ITextRange2 *r2 = NULL;
+        if (d && SUCCEEDED(d->lpVtbl->Range2(d, a, b, &r2))) r = (ITextRange *)r2;
+    } else if (h == g_edit && g_tom) {
+        g_tom->lpVtbl->Range(g_tom, a, b, &r);
+    }
+    return r;
+}
+
+/* Draws the wavy underlines of the misspelled words on screen. */
+static void spell_paint(HWND h)
+{
+    if (!S.spell_check || !IsWindowVisible(h) || (h == g_prev && (!is_read() || g_rendering))) return;
+    int n = 0;
+    spell_hit *hits = spell_scan(h, -1, -1, &n);
+    if (!hits) return;
+    RECT fr;
+    SendMessageW(h, EM_GETRECT, 0, (LPARAM)&fr);
+    HDC dc = GetDC(h);
+    IntersectClipRect(dc, fr.left, fr.top, fr.right, fr.bottom);
+    HPEN pen = CreatePen(PS_SOLID, g_dpi >= 144 ? 2 : 1, g_dark ? RGB(240, 96, 96) : RGB(222, 40, 40));
+    HGDIOBJ old = SelectObject(dc, pen);
+    int amp = S_(2), step = S_(2);
+    for (int i = 0; i < n; i++) {
+        ITextRange *r = spell_range(h, hits[i].cp, hits[i].cp + hits[i].len);
+        if (!r) continue;
+        long x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        HRESULT h0 = r->lpVtbl->GetPoint(r, tomStart | TA_BASELINE | TA_LEFT, &x0, &y0);
+        HRESULT h1 = r->lpVtbl->GetPoint(r, tomEnd | TA_BASELINE | TA_LEFT, &x1, &y1);
+        r->lpVtbl->Release(r);
+        if (h0 != S_OK || h1 != S_OK || y0 != y1 || x1 <= x0) continue; /* hidden or wrapped */
+        POINT p0 = {x0, y0}, p1 = {x1, y1};
+        ScreenToClient(h, &p0);
+        ScreenToClient(h, &p1);
+        int y = p0.y + S_(2);
+        POINT pts[512];
+        int np = 0;
+        for (int x = p0.x; x <= p1.x && np < 512; x += step, np++) {
+            pts[np].x = x;
+            pts[np].y = y + ((np & 1) ? amp : 0);
+        }
+        if (np > 1) Polyline(dc, pts, np);
+    }
+    SelectObject(dc, old);
+    DeleteObject(pen);
+    ReleaseDC(h, dc);
+    free(hits);
+}
+
+/* The misspelled word at cp in control h, if any: its range and text. */
+static int spell_word_at(HWND h, LONG cp, LONG *ws, LONG *we, WCHAR *word, int cap)
+{
+    if (!S.spell_check) return 0;
+    int n = 0;
+    spell_hit *hits = spell_scan(h, cp > 200 ? cp - 200 : 0, cp + 200, &n);
+    int found = 0;
+    for (int i = 0; i < n && !found; i++) {
+        if (cp < hits[i].cp || cp > hits[i].cp + hits[i].len || hits[i].len >= cap) continue;
+        *ws = hits[i].cp;
+        *we = hits[i].cp + hits[i].len;
+        WCHAR *t = h == g_prev ? prev_text(*ws, *we) : get_range(h, *ws, *we);
+        if (t) {
+            wcsncpy(word, t, (size_t)cap - 1);
+            word[cap - 1] = 0;
+            found = 1;
+        }
+        free(t);
+    }
+    free(hits);
+    return found;
+}
+
 static BOOL wheel_scroll(HWND h, WPARAM w);
+static void show_context_menu(HWND h, int sx, int sy);
+
+/* Right click, the Menu key, Shift+F10: the context menu of a view. Returns
+ * 1 when message m was such a request (and the menu was shown). */
+static int context_menu_message(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_RBUTTONUP) {
+        POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        ClientToScreen(h, &pt);
+        show_context_menu(h, pt.x, pt.y);
+        return 1;
+    }
+    if (m == WM_CONTEXTMENU) {
+        show_context_menu(h, GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        return 1;
+    }
+    if ((m == WM_KEYDOWN && w == VK_APPS) || ((m == WM_SYSKEYDOWN || m == WM_KEYDOWN) && w == VK_F10 && GetKeyState(VK_SHIFT) < 0)) {
+        show_context_menu(h, -1, -1);
+        return 1;
+    }
+    return 0;
+}
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
 {
     (void)id;
     (void)ref;
     if (m == WM_MOUSEWHEEL && wheel_scroll(h, w)) return 0;
+    if (context_menu_message(h, m, w, l)) return 0;
+    if (slash_message(h, m, w, l)) return 0;
     if (m == WM_KEYDOWN) {
         int ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
         if (w == VK_RETURN && !ctrl && !alt && !shift && handle_enter()) return 0;
         /* RichEdit paragraph formatting shortcuts make no sense in Markdown. */
         if (ctrl && !alt && (w == 'E' || w == 'L' || w == 'R' || w == 'J' || w == '5' || w == VK_OEM_PLUS)) return 0;
+        if (w == VK_TAB && !ctrl && !alt && edit_table_tab(shift)) { /* from cell to cell in a table */
+            g_slash_eat = 1;
+            return 0;
+        }
+        /* HTML on the clipboard (from a browser or a word processor) is pasted as Markdown */
+        if (((w == 'V' && ctrl && !shift) || (w == VK_INSERT && shift && !ctrl)) && !alt && paste_html_edit(h)) return 0;
+    }
+    if (m == WM_PASTE && paste_html_edit(h)) return 0;
+    if (m == WM_CHAR && w == '/') { /* "/" on an empty line opens the slash menu */
+        CHARRANGE cr = get_sel(h);
+        LONG ps, pe;
+        para_at(cr.cpMin, &ps, &pe, NULL);
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        if (cr.cpMin == cr.cpMax && ps == pe) slash_open(h, cr.cpMin);
+        return r;
     }
     LRESULT r = DefSubclassProc(h, m, w, l);
+    if (m == WM_PAINT) spell_paint(h);
     if (m == WM_PAINT && GetWindowTextLengthW(h) == 0) {
         /* placeholder for an empty document */
         HDC dc = GetDC(h);
@@ -5643,7 +7150,7 @@ static int wys_command(int id)
         wys_render_at(line, off);
         return 1;
     }
-    if (id == IDM_CODEBLOCK || id == IDM_TABLE || id == IDM_HR) {
+    if (id == IDM_CODEBLOCK || id == IDM_HR) {
         wys_flush();
         int kk = k >= 0 ? k : marker_for_cp(sa);
         int at = kk >= 0 ? g_blk[kk].end + 1 : editor_line_count();
@@ -5756,12 +7263,1348 @@ static void toggle_task(int k)
     wys_render_at(line, 0);
 }
 
+/* ------------------------------------------------------------------------ */
+/* Whole-block editing: tables, moving blocks, the slash menu, HTML paste.  */
+/* These work on the Markdown source (with the portable helpers of          */
+/* core/md_edit.c and core/html2md.c) and change it in one undo step; the   */
+/* Read view is rendered again with the caret put back.                     */
+/* ------------------------------------------------------------------------ */
+
+/* Makes the editor hold utf8 ('\n' line breaks), replacing only the part
+ * that differs: one undo step. The Read view is not rendered here. */
+static void editor_set_doc(const char *utf8)
+{
+    int on = 0;
+    WCHAR *old = control_text(g_edit, &on);
+    WCHAR *nw = util_utf8_to_wide(utf8, -1);
+    if (old && nw) {
+        int nn = (int)wcslen(nw);
+        for (int i = 0; i < nn; i++)
+            if (nw[i] == '\n') nw[i] = '\r';
+        int pre = 0, suf = 0;
+        while (pre < on && pre < nn && old[pre] == nw[pre]) pre++;
+        while (suf < on - pre && suf < nn - pre && old[on - 1 - suf] == nw[nn - 1 - suf]) suf++;
+        if (pre < on - suf || pre < nn - suf) {
+            nw[nn - suf] = 0;
+            g_syncing = 1;
+            set_sel(g_edit, pre, on - suf);
+            SendMessageW(g_edit, EM_REPLACESEL, TRUE, (LPARAM)(nw + pre));
+            g_syncing = 0;
+        }
+        g_preview_dirty = 1;
+        update_title();
+    }
+    free(old);
+    free(nw);
+}
+
+/* The last non-blank line of the top-level block that holds `line`. */
+static int top_block_last_line(const char *t, size_t n, int line)
+{
+    md_node *doc = md_parse(t, n);
+    int lines = md_line_count(t, n), res = line;
+    for (const md_node *c = doc->first; c; c = c->next) {
+        int ce = (c->next ? c->next->line : lines) - 1;
+        while (ce > c->line && line_blank(t, n, ce)) ce--;
+        if (c->line <= line && line <= ce) {
+            res = ce;
+            break;
+        }
+        if (c->line > line) break;
+    }
+    md_free(doc);
+    return res;
+}
+
+/* t with `block` as a block of its own in front of line `at` (in place of
+ * that line when it is blank and replace_blank is set), with a blank line
+ * before and after it only where needed. *first: its first line. */
+static char *doc_insert_block(const char *t, size_t n, int at, int replace_blank, const char *block, int *first)
+{
+    size_t a = line_offset(t, n, at), b = a;
+    if (replace_blank && a < n && line_blank(t, n, at)) {
+        while (b < n && t[b] != '\n') b++;
+        if (b < n) b++;
+    }
+    mdbuf o;
+    mdbuf_init(&o);
+    mdbuf_put(&o, t, a);
+    if (o.len > 0 && o.data[o.len - 1] != '\n') mdbuf_putc(&o, '\n');
+    if (o.len > 0) { /* a blank line after the line above unless it is blank */
+        size_t ls = o.len - 1;
+        while (ls > 0 && o.data[ls - 1] != '\n') ls--;
+        int blank = 1;
+        for (size_t i = ls; i + 1 < o.len; i++)
+            if (o.data[i] != ' ' && o.data[i] != '\t' && o.data[i] != '\r') blank = 0;
+        if (!blank) mdbuf_putc(&o, '\n');
+    }
+    int line = 0;
+    for (size_t i = 0; i < o.len; i++)
+        if (o.data[i] == '\n') line++;
+    *first = line;
+    mdbuf_puts(&o, block);
+    mdbuf_putc(&o, '\n');
+    if (b < n) {
+        size_t e = b;
+        int blank = 1;
+        for (; e < n && t[e] != '\n'; e++)
+            if (t[e] != ' ' && t[e] != '\t' && t[e] != '\r') blank = 0;
+        if (!blank) mdbuf_putc(&o, '\n');
+        mdbuf_put(&o, t + b, n - b);
+    }
+    char *r = mdbuf_detach(&o);
+    return r ? r : _strdup("");
+}
+
+/* ---- tables -------------------------------------------------------------- */
+
+static const md_node *table_node_at(const md_node *n, int line, int *last)
+{
+    for (const md_node *c = n->first; c; c = c->next) {
+        if (c->type == MD_TABLE) {
+            int l = c->line;
+            for (const md_node *r = c->first; r; r = r->next) {
+                if (r->line > l) l = r->line;
+                if (r->end_line > l) l = r->end_line;
+            }
+            if (c->line <= line && line <= l) {
+                *last = l;
+                return c;
+            }
+        } else if (c->first && c->type != MD_PARAGRAPH && c->type != MD_HEADING) {
+            const md_node *f = table_node_at(c, line, last);
+            if (f) return f;
+        }
+    }
+    return NULL;
+}
+
+/* The table that holds source line `line`: its first and last line, and
+ * whether it sits inside a quote or list (those are left alone). */
+static int table_lines(const char *t, size_t n, int line, int *first, int *last, int *nested)
+{
+    md_node *doc = md_parse(t, n);
+    const md_node *tb = table_node_at(doc, line, last);
+    if (tb) {
+        *first = tb->line;
+        *nested = tb->parent && tb->parent->type != MD_DOCUMENT;
+    }
+    md_free(doc);
+    return tb != NULL;
+}
+
+/* Byte range of lines first..last of t, without the final line break. */
+static void lines_span(const char *t, size_t n, int first, int last, size_t *s, size_t *e)
+{
+    *s = line_offset(t, n, first);
+    *e = line_offset(t, n, last + 1);
+    if (*e > *s && *e <= n && t[*e - 1] == '\n') (*e)--;
+}
+
+static int caret_source_line(void);
+
+/* Row and column (md_table_cell_at numbering) of the caret in the table. */
+static int table_caret_cell(const char *t, size_t n, int first, int last, int *row, int *col)
+{
+    if (is_read()) {
+        CHARRANGE cr = get_sel(g_prev);
+        int k = marker_for_cp(cr.cpMin);
+        LONG a, b;
+        if (k < 0 || g_blk[k].kind != BK_ROW || !blk_range(k, &a, &b)) return 0;
+        int rl = g_blk[k].line - first;
+        *row = rl <= 0 ? 0 : rl - 1;
+        int c = 0;
+        if (cr.cpMin > a) {
+            WCHAR *s = prev_text(a, cr.cpMin);
+            for (WCHAR *p = s; p && *p; p++)
+                if (*p == 0x07) c++;
+            free(s);
+        }
+        *col = c;
+        return 1;
+    }
+    CHARRANGE cr = get_sel(g_edit);
+    LONG ps;
+    long line;
+    para_at(cr.cpMin, &ps, NULL, &line);
+    size_t ts, te;
+    lines_span(t, n, first, last, &ts, &te);
+    size_t ls = line_offset(t, n, (int)line);
+    int bl = 0;
+    WCHAR *pre = get_range(g_edit, ps, cr.cpMin);
+    char *u = pre ? util_wide_to_utf8(pre, -1, &bl) : NULL;
+    free(pre);
+    free(u);
+    if (ls + (size_t)bl < ts) return 0;
+    return md_table_cell_at(t + ts, te - ts, ls + (size_t)bl - ts, row, col);
+}
+
+/* Puts the caret into cell (row, col) of the table text `tbl` that starts
+ * on source line `first` (with select, the cell's text is selected). */
+static void table_place_caret(int first, const char *tbl, int row, int col, int select)
+{
+    size_t s = 0, e = 0, tl = strlen(tbl);
+    if (!md_table_cell_span(tbl, tl, row, col, &s, &e)) s = e = 0;
+    if (!is_read()) {
+        int li = 0;
+        size_t ls = 0;
+        for (size_t i = 0; i < s; i++)
+            if (tbl[i] == '\n') {
+                li++;
+                ls = i + 1;
+            }
+        WCHAR *w1 = util_utf8_to_wide(tbl + ls, (int)(s - ls)), *w2 = util_utf8_to_wide(tbl + s, (int)(e - s));
+        LONG base = para_start_of_line(first + li) + (w1 ? (LONG)wcslen(w1) : 0);
+        LONG end = base + (w2 ? (LONG)wcslen(w2) : 0);
+        free(w1);
+        free(w2);
+        set_sel(g_edit, select ? base : end, end);
+        SendMessageW(g_edit, EM_SCROLLCARET, 0, 0);
+        SetFocus(g_edit);
+        return;
+    }
+    int rline = first + (row == 0 ? 0 : row + 1);
+    wys_render_at(rline, 0);
+    int k = -1;
+    for (int j = 0; j < g_mcount; j++)
+        if (g_mline[j] == rline && g_blk[j].kind == BK_ROW) {
+            k = j;
+            break;
+        }
+    LONG a, b;
+    if (k < 0 || !blk_range(k, &a, &b)) return;
+    WCHAR *t = prev_text(a, b);
+    LONG pos = 0, n = t ? (LONG)wcslen(t) : 0;
+    for (int c = 0; c < col && pos < n; c++) {
+        while (pos < n && t[pos] != 0x07) pos++;
+        if (pos < n) pos++;
+    }
+    LONG end = pos;
+    while (end < n && t[end] != 0x07) end++;
+    free(t);
+    set_sel(g_prev, a + (select ? pos : end), a + end);
+}
+
+static int g_table_col0; /* the next table_op() puts the caret in the first column */
+
+/* Runs one md_table_edit() operation on the table at the caret. */
+static void table_op(int op)
+{
+    int col0 = g_table_col0;
+    g_table_col0 = 0;
+    if (is_read()) {
+        if (g_raw_line >= 0) return;
+        wys_flush();
+    }
+    int len = 0;
+    char *t = editor_utf8(&len);
+    if (!t) return;
+    int first = 0, last = 0, nested = 0, row = 0, col = 0;
+    int line = caret_source_line();
+    char *nt = NULL;
+    size_t ts = 0, te = 0;
+    if (table_lines(t, (size_t)len, line, &first, &last, &nested) && !nested &&
+        table_caret_cell(t, (size_t)len, first, last, &row, &col)) {
+        lines_span(t, (size_t)len, first, last, &ts, &te);
+        int nr = 0, nc = 0;
+        nt = md_table_edit(t + ts, te - ts, (md_table_op)op, row, col, &nr, &nc);
+        if (col0) nc = 0;
+        if (nt) {
+            mdbuf o;
+            mdbuf_init(&o);
+            mdbuf_put(&o, t, ts);
+            if (*nt) {
+                mdbuf_puts(&o, nt);
+                mdbuf_put(&o, t + te, (size_t)len - te);
+            } else { /* the table is gone, with its line break */
+                size_t from = te < (size_t)len ? te + 1 : te;
+                /* blank lines on both sides: one of them goes too */
+                if (from < (size_t)len && t[from] == '\n' && (ts == 0 || (ts >= 2 && t[ts - 2] == '\n'))) from++;
+                mdbuf_put(&o, t + from, (size_t)len - from);
+            }
+            editor_set_doc(o.data ? o.data : "");
+            mdbuf_free(&o);
+            if (*nt) {
+                table_place_caret(first, nt, nr, nc, 0);
+            } else if (is_read()) {
+                wys_render_at(first > 0 ? first - 1 : 0, 0);
+            } else {
+                LONG cp = para_start_of_line(first);
+                set_sel(g_edit, cp, cp);
+            }
+        }
+    }
+    if (!nt) MessageBeep(MB_OK);
+    free(nt);
+    free(t);
+}
+
+/* Is the caret in a table, and may that table be changed (*ok)? */
+static int caret_in_table(int *ok)
+{
+    *ok = 0;
+    if (is_read() && (g_raw_line >= 0 || g_welcome_shown)) return 0;
+    int len = 0;
+    char *t = editor_utf8(&len);
+    if (!t) return 0;
+    int first, last, nested = 0;
+    int in = table_lines(t, (size_t)len, caret_source_line(), &first, &last, &nested);
+    free(t);
+    *ok = in && !nested;
+    return in;
+}
+
+/* Tab in a table of the Edit view: the next (or previous) cell, selected;
+ * Tab in the last cell adds a row. Returns 0 when the caret is not in a
+ * table (the Tab is typed). */
+static int edit_table_tab(int back)
+{
+    int len = 0;
+    char *t = editor_utf8(&len);
+    if (!t) return 0;
+    int first, last, nested = 0, row, col;
+    CHARRANGE cr = get_sel(g_edit);
+    long line;
+    para_at(cr.cpMin, NULL, NULL, &line);
+    if (!table_lines(t, (size_t)len, (int)line, &first, &last, &nested) || nested ||
+        !table_caret_cell(t, (size_t)len, first, last, &row, &col)) {
+        free(t);
+        return 0;
+    }
+    size_t ts, te, s, e;
+    lines_span(t, (size_t)len, first, last, &ts, &te);
+    char *tbl = md_xstrndup(t + ts, te - ts);
+    free(t);
+    size_t tl = strlen(tbl);
+    int r = row, c = col;
+    if (!back) {
+        if (md_table_cell_span(tbl, tl, row, col + 1, &s, &e)) c = col + 1;
+        else if (md_table_cell_span(tbl, tl, row + 1, 0, &s, &e)) r = row + 1, c = 0;
+        else {
+            free(tbl);
+            g_table_col0 = 1;
+            table_op(MD_TABLE_ROW_BELOW); /* Tab in the last cell: a new row, from its first cell */
+            return 1;
+        }
+    } else if (col > 0) {
+        c = col - 1;
+    } else if (row > 0) {
+        r = row - 1;
+        c = 0;
+        while (md_table_cell_span(tbl, tl, r, c + 1, &s, &e)) c++;
+    }
+    table_place_caret(first, tbl, r, c, 1);
+    free(tbl);
+    return 1;
+}
+
+/* Inserts a new table (md_table_new) as a block of its own: in the Read
+ * view in place of an empty paragraph or after the block at the caret, in
+ * the Edit view on an empty caret line or below it. The caret lands in the
+ * first header cell with its text selected. */
+static void insert_table(int rows, int cols)
+{
+    char *tbl = md_table_new(rows, cols);
+    if (!tbl) return;
+    if (is_read() && g_raw_line >= 0) {
+        POINT none = {0, 0};
+        raw_open(-1, 0, none);
+    }
+    if (is_read()) wys_flush();
+    int len = 0;
+    char *t = editor_utf8(&len);
+    if (!t) {
+        free(tbl);
+        return;
+    }
+    int at = 0, replace = 0;
+    if (is_read()) {
+        CHARRANGE cr = get_sel(g_prev);
+        if (g_welcome_shown || g_mcount == 0 || g_pend == -2) {
+            at = 0;
+            replace = 1;
+            g_welcome_off = 1;
+        } else if (g_pend == -3 && cr.cpMin == g_pend_cp) {
+            at = g_pend_line;
+        } else if (g_pend >= 0 && g_pend < g_mcount && cr.cpMin == g_pend_cp) {
+            at = top_block_last_line(t, (size_t)len, g_blk[g_pend].line) + 1;
+        } else {
+            int k = marker_for_cp(cr.cpMin), line = k >= 0 ? g_mline[k] : 0;
+            if (line_blank(t, (size_t)len, line)) {
+                at = line; /* an empty paragraph (left by the slash menu) */
+                replace = 1;
+            } else {
+                at = top_block_last_line(t, (size_t)len, line) + 1;
+            }
+        }
+    } else {
+        CHARRANGE cr = get_sel(g_edit);
+        long line;
+        para_at(cr.cpMin, NULL, NULL, &line);
+        if (line_blank(t, (size_t)len, (int)line)) {
+            at = (int)line;
+            replace = 1;
+        } else {
+            at = (int)line + 1;
+        }
+    }
+    int first = 0;
+    char *nd = doc_insert_block(t, (size_t)len, at, replace, tbl, &first);
+    free(t);
+    editor_set_doc(nd);
+    free(nd);
+    table_place_caret(first, tbl, 0, 0, 1);
+    free(tbl);
+}
+
+/* The grid picker: an 8 x 8 grid of cells; the highlighted rectangle is
+ * the table's size (columns x rows, the header row counted). */
+#define GRID_N 8
+typedef struct grid_state {
+    HWND wnd;
+    int rows, cols, done;
+} grid_state;
+static grid_state g_grid;
+
+static void grid_metrics(int *cell, int *gap, int *pad, int *label)
+{
+    *cell = S_(20);
+    *gap = S_(4);
+    *pad = S_(12);
+    *label = S_(28);
+}
+
+static LRESULT CALLBACK grid_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    int cell, gap, pad, label;
+    grid_metrics(&cell, &gap, &pad, &label);
+    switch (m) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC mdc = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = SelectObject(mdc, bmp);
+        fill_rect(mdc, &rc, P.bar_bg);
+        RECT edge = rc;
+        HBRUSH br = CreateSolidBrush(P.bar_border);
+        FrameRect(mdc, &edge, br);
+        DeleteObject(br);
+        for (int r = 0; r < GRID_N; r++)
+            for (int c = 0; c < GRID_N; c++) {
+                RECT cr = {pad + c * (cell + gap), pad + r * (cell + gap), 0, 0};
+                cr.right = cr.left + cell;
+                cr.bottom = cr.top + cell;
+                int on = r < g_grid.rows && c < g_grid.cols;
+                fill_round(mdc, &cr, SF(3), on ? P.accent : P.track);
+                if (!on) stroke_round(mdc, &cr, SF(3), SF(1), P.bar_border);
+            }
+        WCHAR txt[32];
+        if (g_grid.rows > 0 && g_grid.cols > 0) swprintf(txt, 32, L"%d \x00D7 %d", g_grid.cols, g_grid.rows);
+        else wcscpy(txt, L"Table");
+        RECT tr = {0, rc.bottom - label - S_(4), rc.right, rc.bottom - S_(4)};
+        draw_text(mdc, txt, &tr, g_font_bold, P.bar_fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int x = GET_X_LPARAM(l) - pad, y = GET_Y_LPARAM(l) - pad;
+        int c = x < 0 ? 1 : x / (cell + gap) + 1, r = y < 0 ? 1 : y / (cell + gap) + 1;
+        if (c > GRID_N) c = GRID_N;
+        if (r > GRID_N) r = GRID_N;
+        if (c != g_grid.cols || r != g_grid.rows) {
+            g_grid.cols = c;
+            g_grid.rows = r;
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (g_grid.rows > 0 && g_grid.cols > 0) g_grid.done = 1;
+        return 0;
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) g_grid.done = -1;
+        else if (w == VK_RETURN && g_grid.rows > 0 && g_grid.cols > 0) g_grid.done = 1;
+        else {
+            int r = g_grid.rows < 1 ? 1 : g_grid.rows, c = g_grid.cols < 1 ? 1 : g_grid.cols;
+            if (w == VK_RIGHT && c < GRID_N) c++;
+            if (w == VK_LEFT && c > 1) c--;
+            if (w == VK_DOWN && r < GRID_N) r++;
+            if (w == VK_UP && r > 1) r--;
+            g_grid.rows = r;
+            g_grid.cols = c;
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE && !g_grid.done) g_grid.done = -1;
+        return 0;
+    case WM_CLOSE:
+        g_grid.done = -1;
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+/* Shows the picker with its top left corner at screen point `at` until a
+ * size is chosen (returns 1) or it is closed. */
+static int grid_pick(POINT at, int *rows, int *cols)
+{
+    int cell, gap, pad, label;
+    grid_metrics(&cell, &gap, &pad, &label);
+    int w = pad * 2 + GRID_N * cell + (GRID_N - 1) * gap, h = w - pad + label + S_(4);
+    HMONITOR mon = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {sizeof mi};
+    if (GetMonitorInfoW(mon, &mi)) {
+        if (at.x + w > mi.rcWork.right) at.x = mi.rcWork.right - w;
+        if (at.y + h > mi.rcWork.bottom) at.y = at.y - h - S_(30);
+    }
+    memset(&g_grid, 0, sizeof g_grid);
+    g_grid.rows = 3; /* a header and two rows of three columns to start with */
+    g_grid.cols = 3;
+    g_grid.wnd = CreateWindowExW(WS_EX_TOOLWINDOW, GRID_CLASS, L"Table size", WS_POPUP, at.x, at.y, w, h, g_main, NULL,
+                                 g_inst, NULL);
+    if (!g_grid.wnd) return 0;
+    int round = 2; /* DWMWCP_ROUND: Windows 11 rounds the corners */
+    DwmSetWindowAttribute(g_grid.wnd, 33, &round, sizeof round);
+    ShowWindow(g_grid.wnd, SW_SHOW);
+    SetForegroundWindow(g_grid.wnd);
+    SetFocus(g_grid.wnd);
+    MSG msg;
+    while (!g_grid.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (!g_grid.done) PostQuitMessage(0); /* WM_QUIT arrived meanwhile */
+    DestroyWindow(g_grid.wnd);
+    g_grid.wnd = NULL;
+    *rows = g_grid.rows;
+    *cols = g_grid.cols;
+    return g_grid.done > 0;
+}
+
+
+/* Format > Table..., the toolbar, the context menu and the slash menu. */
+static void cmd_table_picker(void)
+{
+    HWND v = is_read() ? g_prev : g_edit;
+    POINT pt;
+    if (g_grid_anchor_set) {
+        pt.x = g_grid_anchor.left;
+        pt.y = g_grid_anchor.bottom + S_(4);
+        g_grid_anchor_set = 0;
+    } else {
+        CHARRANGE cr = get_sel(v);
+        POINTL p = {0, 0};
+        SendMessageW(v, EM_POSFROMCHAR, (WPARAM)&p, cr.cpMin);
+        pt.x = p.x;
+        pt.y = p.y + S_(26);
+        ClientToScreen(v, &pt);
+    }
+    int rows = 0, cols = 0;
+    int ok = grid_pick(pt, &rows, &cols);
+    SetFocus(v);
+    if (ok) insert_table(rows, cols);
+}
+
+/* ---- moving blocks (Alt+Up / Alt+Down) -------------------------------- */
+
+static int same_line(const char *a, size_t an, int la, const char *b, size_t bn, int lb)
+{
+    size_t as = line_offset(a, an, la), bs = line_offset(b, bn, lb), ae = as, be = bs;
+    while (ae < an && a[ae] != '\n') ae++;
+    while (be < bn && b[be] != '\n') be++;
+    return ae - as == be - bs && memcmp(a + as, b + bs, ae - as) == 0;
+}
+
+static void cmd_move_block(int dir)
+{
+    if (is_read() && g_raw_line >= 0) {
+        POINT none = {0, 0};
+        raw_open(-1, 0, none);
+    }
+    int line = 0, mline = 0;
+    long off = 0, column = 0;
+    if (is_read()) {
+        if (g_welcome_shown || g_mcount == 0) return;
+        wys_flush();
+        CHARRANGE cr = get_sel(g_prev);
+        int k = marker_for_cp(cr.cpMin);
+        if (k < 0) {
+            MessageBeep(MB_OK);
+            return;
+        }
+        LONG a, b;
+        if (g_blk[k].editable && blk_range(k, &a, &b) && cr.cpMin >= a) off = vis_count(a, cr.cpMin);
+        mline = line = g_mline[k];
+    } else {
+        CHARRANGE cr = get_sel(g_edit);
+        LONG ps;
+        long l;
+        para_at(cr.cpMin, &ps, NULL, &l);
+        line = (int)l;
+        column = cr.cpMin - ps;
+    }
+    int len = 0;
+    char *t = editor_utf8(&len);
+    if (!t) return;
+    int nl = 0;
+    char *nd = md_move_block(t, (size_t)len, line, dir, &nl);
+    if (!nd) {
+        free(t);
+        MessageBeep(MB_OK);
+        return;
+    }
+    /* where the caret's line went: the moved block starts at nl now */
+    size_t ndl = strlen(nd);
+    int shift = 0;
+    for (int j = 0; j <= 400 && line - j >= 0; j++)
+        if (same_line(t, (size_t)len, line, nd, ndl, nl + j) && same_line(t, (size_t)len, line - j, nd, ndl, nl)) {
+            shift = nl - (line - j);
+            break;
+        }
+    free(t);
+    editor_set_doc(nd);
+    free(nd);
+    if (is_read()) {
+        wys_render_at(mline + shift, off);
+    } else {
+        LONG cp = para_start_of_line(line + shift), ce;
+        para_at(cp, NULL, &ce, NULL);
+        cp += column;
+        if (cp > ce) cp = ce;
+        set_sel(g_edit, cp, cp);
+        SendMessageW(g_edit, EM_SCROLLCARET, 0, 0);
+    }
+}
+
+/* ---- HTML paste ---------------------------------------------------------- */
+
+static const char *find_ci(const char *s, size_t n, const char *what)
+{
+    size_t w = strlen(what);
+    for (size_t i = 0; i + w <= n; i++)
+        if (_strnicmp(s + i, what, w) == 0) return s + i;
+    return NULL;
+}
+
+/* Markdown for the "HTML Format" on the clipboard, or NULL (none, empty,
+ * or put there by Domdly itself, which pastes back as it copied). */
+static char *clipboard_html_md(void)
+{
+    UINT fmt = RegisterClipboardFormatW(L"HTML Format");
+    if (!fmt || !IsClipboardFormatAvailable(fmt)) return NULL;
+    HWND owner = GetClipboardOwner();
+    DWORD pid = 0;
+    if (owner) GetWindowThreadProcessId(owner, &pid);
+    if (pid == GetCurrentProcessId()) return NULL;
+    if (!OpenClipboard(g_main)) return NULL;
+    char *md = NULL;
+    HANDLE hd = GetClipboardData(fmt);
+    const char *cf = hd ? (const char *)GlobalLock(hd) : NULL;
+    if (cf) {
+        size_t len = GlobalSize(hd), n = 0;
+        while (n < len && cf[n]) n++;
+        size_t fl = 0;
+        const char *frag = md_cf_html_fragment(cf, n, &fl);
+        /* Browsers leave <ul>/<table> outside the fragment when only part of
+           a list or table is selected: then the whole HTML is converted. */
+        int orphan = (find_ci(frag, fl, "<li") && !find_ci(frag, fl, "<ul") && !find_ci(frag, fl, "<ol")) ||
+                     ((find_ci(frag, fl, "<td") || find_ci(frag, fl, "<th") || find_ci(frag, fl, "<tr")) &&
+                      !find_ci(frag, fl, "<table"));
+        if (orphan) {
+            const char *sh = find_ci(cf, n, "StartHTML:");
+            long start = sh ? atol(sh + 10) : -1;
+            if (start > 0 && (size_t)start < n) {
+                frag = cf + start;
+                fl = n - (size_t)start;
+            } else {
+                const char *body = find_ci(cf, n, "<body");
+                if (body) {
+                    frag = body;
+                    fl = n - (size_t)(body - cf);
+                }
+            }
+        }
+        md = md_from_html(frag, fl);
+        GlobalUnlock(hd);
+    }
+    CloseClipboard();
+    if (md) {
+        const char *p = md;
+        while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r') p++;
+        if (!*p) {
+            free(md);
+            md = NULL;
+        }
+    }
+    return md;
+}
+
+/* Whether Markdown is more than inline text: several blocks, or a first
+ * block that is not a paragraph. */
+static int md_is_block(const char *md)
+{
+    if (strstr(md, "\n\n")) return 1;
+    md_node *doc = md_parse(md, strlen(md));
+    int block = doc->first && (doc->first->next || doc->first->type != MD_PARAGRAPH);
+    md_free(doc);
+    return block;
+}
+
+/* Edit view: pastes the clipboard's HTML as Markdown. Returns 0 when there
+ * is none (the normal paste goes on). */
+static int paste_html_edit(HWND h)
+{
+    char *md = clipboard_html_md();
+    if (!md) return 0;
+    CHARRANGE cr = get_sel(h);
+    mdbuf o;
+    mdbuf_init(&o);
+    if (md_is_block(md)) {
+        LONG ls, le, ps2, pe2;
+        para_at(cr.cpMin, &ls, NULL, NULL);
+        para_at(cr.cpMax, NULL, &le, NULL);
+        WCHAR *before = get_range(h, ls, cr.cpMin), *after = get_range(h, cr.cpMax, le);
+        int text_before = 0, text_after = 0;
+        for (WCHAR *p = before; p && *p; p++) text_before |= *p != ' ' && *p != '\t';
+        for (WCHAR *p = after; p && *p; p++) text_after |= *p != ' ' && *p != '\t';
+        free(before);
+        free(after);
+        int prev_text = 0, next_text = 0;
+        if (!text_before && ls > 0) { /* the line above */
+            para_at(ls - 1, &ps2, &pe2, NULL);
+            WCHAR *pl = get_range(h, ps2, pe2);
+            for (WCHAR *p = pl; p && *p; p++) prev_text |= *p != ' ' && *p != '\t';
+            free(pl);
+        }
+        LONG total = GetWindowTextLengthW(h);
+        if (!text_after && le < total) { /* the line below */
+            para_at(le + 1, &ps2, &pe2, NULL);
+            WCHAR *nl = get_range(h, ps2, pe2);
+            for (WCHAR *p = nl; p && *p; p++) next_text |= *p != ' ' && *p != '\t';
+            free(nl);
+        }
+        if (text_before) mdbuf_puts(&o, "\n\n");
+        else if (prev_text) mdbuf_putc(&o, '\n');
+        mdbuf_puts(&o, md);
+        if (text_after) mdbuf_puts(&o, "\n\n");
+        else if (next_text) mdbuf_putc(&o, '\n');
+    } else {
+        mdbuf_puts(&o, md);
+    }
+    free(md);
+    WCHAR *w = util_utf8_to_wide(o.data ? o.data : "", -1);
+    mdbuf_free(&o);
+    if (w) {
+        for (WCHAR *p = w; *p; p++)
+            if (*p == '\n') *p = '\r';
+        SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)w);
+        free(w);
+        SendMessageW(h, EM_SCROLLCARET, 0, 0);
+    }
+    return 1;
+}
+
+/* Read view: the clipboard's HTML as Markdown, or NULL. Block-level
+ * Markdown is kept apart from the text around the caret with blank lines;
+ * when the caret is not in a paragraph it goes after that block. */
+static int paste_html_read(void)
+{
+    char *md = clipboard_html_md();
+    if (!md) return 0;
+    if (!md_is_block(md) || all_selected()) {
+        wys_paste_md(md);
+        return 1;
+    }
+    LONG sa, sb;
+    int k2, k = edit_target(&sa, &sb, &k2);
+    if (g_pend != -1 && sa == sb && sa == g_pend_cp) {
+        wys_paste_md(md);
+        return 1;
+    }
+    if (k >= 0 && g_blk[k].kind == BK_PARA && k2 == k) {
+        LONG a, b;
+        blk_range(k, &a, &b);
+        mdbuf o;
+        mdbuf_init(&o);
+        if (sa > a) mdbuf_puts(&o, "\n\n");
+        mdbuf_puts(&o, md);
+        if (sb < b) mdbuf_puts(&o, "\n\n");
+        free(md);
+        wys_paste_md(mdbuf_detach(&o));
+        return 1;
+    }
+    /* in a heading, list item, table or code block: a new block after it */
+    wys_flush();
+    int len = 0;
+    char *t = editor_utf8(&len);
+    int kk = marker_for_cp(sa), line = kk >= 0 ? g_mline[kk] : 0, first = 0;
+    char *nd = t ? doc_insert_block(t, (size_t)len, top_block_last_line(t, (size_t)len, line) + 1, 0, md, &first) : NULL;
+    free(t);
+    free(md);
+    if (nd) {
+        editor_set_doc(nd);
+        free(nd);
+        wys_render_at(first, 0);
+    }
+    return 1;
+}
+
+/* ---- the slash menu ------------------------------------------------------ */
+
+typedef struct slash_cmd {
+    int id, heading;
+    const WCHAR *name, *hint;
+} slash_cmd;
+static const slash_cmd g_slash_cmds[] = {
+    {IDM_H1, 1, L"Heading 1", L"Ctrl+1"},
+    {IDM_H2, 2, L"Heading 2", L"Ctrl+2"},
+    {IDM_H3, 3, L"Heading 3", L"Ctrl+3"},
+    {IDM_BULLET, 0, L"Bulleted List", L"Ctrl+Shift+8"},
+    {IDM_NUMBERED, 0, L"Numbered List", L"Ctrl+Shift+7"},
+    {IDM_TASK, 0, L"Task List", L"Ctrl+Shift+9"},
+    {IDM_QUOTE, 0, L"Quote", L"Ctrl+Shift+Q"},
+    {IDM_CODEBLOCK, 0, L"Code Block", L"Ctrl+Shift+`"},
+    {IDM_TABLE, 0, L"Table", L"Choose a size"},
+    {IDM_HR, 0, L"Horizontal Rule", L""},
+    {IDM_IMAGE, 0, L"Image", L""},
+    {IDM_LINK, 0, L"Link", L"Ctrl+K"},
+};
+#define SLASH_COUNT ((int)(sizeof g_slash_cmds / sizeof g_slash_cmds[0]))
+
+static HWND g_slash;       /* the popup (never activated: typing stays in the view) */
+static HWND g_slash_view;  /* the view it belongs to */
+static LONG g_slash_cp;    /* position of the '/' */
+static int g_slash_match[SLASH_COUNT], g_slash_n, g_slash_sel;
+
+static void slash_close(void)
+{
+    if (g_slash) ShowWindow(g_slash, SW_HIDE);
+    g_slash_view = NULL;
+}
+
+static void slash_layout(void)
+{
+    int ih = S_(30), pad = S_(6), w = S_(300);
+    int h = pad * 2 + (g_slash_n > 0 ? g_slash_n : 1) * ih;
+    CHARRANGE cr = get_sel(g_slash_view);
+    POINTL p = {0, 0};
+    SendMessageW(g_slash_view, EM_POSFROMCHAR, (WPARAM)&p, g_slash_cp);
+    POINT pt = {p.x - S_(6), p.y + MulDiv(S_(26), S.zoom > 0 ? S.zoom : 100, 100)};
+    (void)cr;
+    ClientToScreen(g_slash_view, &pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {sizeof mi};
+    if (GetMonitorInfoW(mon, &mi)) {
+        if (pt.y + h > mi.rcWork.bottom) pt.y -= h + S_(34);
+        if (pt.x + w > mi.rcWork.right) pt.x = mi.rcWork.right - w;
+    }
+    SetWindowPos(g_slash, HWND_TOP, pt.x, pt.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_slash, NULL, FALSE);
+}
+
+/* The text typed after the '/' decides what is listed. */
+static void slash_filter(const WCHAR *q)
+{
+    WCHAR lq[40];
+    size_t n = 0;
+    for (; q[n] && n < 39; n++) lq[n] = (WCHAR)towlower(q[n]);
+    lq[n] = 0;
+    g_slash_n = 0;
+    for (int i = 0; i < SLASH_COUNT; i++) {
+        WCHAR name[40];
+        size_t k = 0;
+        for (; g_slash_cmds[i].name[k] && k < 39; k++) name[k] = (WCHAR)towlower(g_slash_cmds[i].name[k]);
+        name[k] = 0;
+        int hit = !lq[0] || wcsstr(name, lq) != NULL;
+        int hd = g_slash_cmds[i].heading;
+        if (!hit && hd) { /* "/2" and "/h2" find Heading 2 */
+            WCHAR a[4], b[4];
+            swprintf(a, 4, L"%d", hd);
+            swprintf(b, 4, L"h%d", hd);
+            hit = wcscmp(lq, a) == 0 || wcscmp(lq, b) == 0;
+        }
+        if (hit) g_slash_match[g_slash_n++] = i;
+    }
+    if (g_slash_sel >= g_slash_n) g_slash_sel = 0;
+}
+
+static void slash_open(HWND view, LONG slash_cp)
+{
+    g_slash_view = view;
+    g_slash_cp = slash_cp;
+    g_slash_sel = 0;
+    slash_filter(L"");
+    if (!g_slash)
+        g_slash = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, SLASH_CLASS, L"", WS_POPUP, 0, 0,
+                                  10, 10, g_main, NULL, g_inst, NULL);
+    if (!g_slash) return;
+    int round = 2;
+    DwmSetWindowAttribute(g_slash, 33, &round, sizeof round);
+    slash_layout();
+}
+
+/* After a key was typed while the menu is open: the query is read again. */
+static void slash_update(void)
+{
+    if (!g_slash_view) return;
+    CHARRANGE cr = get_sel(g_slash_view);
+    if (cr.cpMin != cr.cpMax || cr.cpMin <= g_slash_cp || cr.cpMin - g_slash_cp > 32) {
+        slash_close();
+        return;
+    }
+    WCHAR *t = get_range(g_slash_view, g_slash_cp, cr.cpMin);
+    int ok = t && t[0] == '/';
+    for (WCHAR *p = t; ok && *p; p++)
+        if (*p == ' ' || *p == '\r' || *p == '\t' || *p == 0x0B || *p == 0x07) ok = 0;
+    if (!ok) {
+        free(t);
+        slash_close();
+        return;
+    }
+    slash_filter(t + 1);
+    free(t);
+    slash_layout();
+}
+
+/* Runs the chosen command in place of the "/query" text. */
+static void slash_apply(int i)
+{
+    if (i < 0 || i >= g_slash_n || !g_slash_view) {
+        slash_close();
+        return;
+    }
+    int id = g_slash_cmds[g_slash_match[i]].id;
+    HWND v = g_slash_view;
+    LONG a = g_slash_cp;
+    slash_close();
+    CHARRANGE cr = get_sel(v);
+    /* headings, lists and quotes: the line gets its prefix in place of "/query" */
+    const char *pre = id == IDM_H1 ? "# " : id == IDM_H2 ? "## " : id == IDM_H3 ? "### " : id == IDM_BULLET ? "- " :
+                      id == IDM_NUMBERED ? "1. " : id == IDM_TASK ? "- [ ] " : id == IDM_QUOTE ? "> " : NULL;
+    if (v == g_edit) {
+        set_sel(v, a, cr.cpMax);
+        WCHAR *w = util_utf8_to_wide(pre ? pre : "", -1);
+        SendMessageW(v, EM_REPLACESEL, TRUE, (LPARAM)(w ? w : L""));
+        free(w);
+        if (pre) return;
+        if (id == IDM_TABLE) cmd_table_picker();
+        else on_command(id);
+        return;
+    }
+    /* Read view: the paragraph holding "/query" is replaced in the source
+       (its typing is dropped, not written back first: one undo step) */
+    int k = marker_for_cp(a);
+    if (g_wys_dirty >= 0 && g_wys_dirty == k) {
+        g_wys_dirty = -1;
+        KillTimer(g_main, TIMER_SYNC);
+    } else {
+        wys_flush();
+    }
+    if (k < 0 || !is_textual(k)) return;
+    blk *B = &g_blk[k];
+    int line = B->line, end = B->end;
+    if (id == IDM_IMAGE || id == IDM_LINK) { /* these need a paragraph to work in */
+        set_sel(v, a, cr.cpMax);
+        native_replace(L"", k);
+        wys_flush();
+        on_command(id);
+        return;
+    }
+    mdbuf o;
+    mdbuf_init(&o);
+    mdbuf_puts(&o, B->cpfx);
+    if (pre) mdbuf_puts(&o, pre);
+    else if (id == IDM_CODEBLOCK) {
+        mdbuf_puts(&o, "```\n");
+        mdbuf_puts(&o, B->cpfx);
+        mdbuf_putc(&o, '\n');
+        mdbuf_puts(&o, B->cpfx);
+        mdbuf_puts(&o, "```");
+    } else if (id == IDM_HR) {
+        mdbuf_puts(&o, "---");
+    }
+    if (id == IDM_QUOTE) mdbuf_puts(&o, "Quote"); /* an empty quote would not be shown: a word to type over */
+    splice_source(line, end, o.data ? o.data : "");
+    mdbuf_free(&o);
+    wys_render_at(line, 0);
+    if (id == IDM_QUOTE) {
+        for (int j = 0; j < g_mcount; j++) {
+            LONG qa, qb;
+            if (g_mline[j] == line && blk_range(j, &qa, &qb)) {
+                set_sel(g_prev, qa, qb);
+                break;
+            }
+        }
+    }
+    if (id == IDM_TABLE) cmd_table_picker();
+}
+
+static LRESULT CALLBACK slash_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    int ih = S_(30), pad = S_(6);
+    switch (m) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC mdc = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = SelectObject(mdc, bmp);
+        fill_rect(mdc, &rc, P.bar_bg);
+        HBRUSH br = CreateSolidBrush(P.bar_border);
+        FrameRect(mdc, &rc, br);
+        DeleteObject(br);
+        if (g_slash_n == 0) {
+            RECT r = {pad + S_(10), pad, rc.right - pad, pad + ih};
+            draw_text(mdc, L"No matching block", &r, g_font_ui, P.bar_muted, DT_SINGLELINE | DT_VCENTER);
+        }
+        for (int i = 0; i < g_slash_n; i++) {
+            const slash_cmd *c = &g_slash_cmds[g_slash_match[i]];
+            RECT r = {pad, pad + i * ih, rc.right - pad, pad + (i + 1) * ih};
+            if (i == g_slash_sel) fill_round(mdc, &r, SF(6), P.hover);
+            RECT nr = r, hr = r;
+            nr.left += S_(10);
+            hr.right -= S_(10);
+            draw_text(mdc, c->name, &nr, i == g_slash_sel ? g_font_bold : g_font_ui, P.bar_fg, DT_SINGLELINE | DT_VCENTER);
+            draw_text(mdc, c->hint, &hr, g_font_small, P.bar_muted, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        }
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int i = (GET_Y_LPARAM(l) - pad) / ih;
+        if (i >= 0 && i < g_slash_n && i != g_slash_sel) {
+            g_slash_sel = i;
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        int i = (GET_Y_LPARAM(l) - pad) / ih;
+        if (i >= 0 && i < g_slash_n) slash_apply(i);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+/* Key and mouse messages of a view while the slash menu is open. Returns 1
+ * when the message was used up. */
+static int slash_message(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    (void)l;
+    if (m == WM_CHAR && g_slash_eat) {
+        g_slash_eat = 0;
+        if (w == '\r' || w == '\n' || w == '\t' || w == 0x1B) return 1;
+    }
+    if (!g_slash_view || h != g_slash_view) return 0;
+    switch (m) {
+    case WM_KEYDOWN:
+        if (w == VK_UP || w == VK_DOWN) {
+            if (g_slash_n > 0) g_slash_sel = (g_slash_sel + (w == VK_UP ? g_slash_n - 1 : 1)) % g_slash_n;
+            InvalidateRect(g_slash, NULL, FALSE);
+            return 1;
+        }
+        if (w == VK_RETURN || w == VK_TAB) {
+            g_slash_eat = 1;
+            if (g_slash_n > 0) slash_apply(g_slash_sel);
+            else slash_close();
+            return 1;
+        }
+        if (w == VK_ESCAPE) {
+            g_slash_eat = 1;
+            slash_close();
+            return 1;
+        }
+        PostMessageW(g_main, WM_APP_SLASH, 0, 0); /* Backspace, arrows...: look again afterwards */
+        return 0;
+    case WM_CHAR:
+        PostMessageW(g_main, WM_APP_SLASH, 0, 0);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MOUSEWHEEL:
+    case WM_KILLFOCUS:
+        slash_close();
+        return 0;
+    }
+    return 0;
+}
+
+/* ---- the spell check language -------------------------------------------- */
+
+static WCHAR g_spell_langs[IDM_SPELL_LANG_LAST - IDM_SPELL_LANG_FIRST + 1][LOCALE_NAME_MAX_LENGTH];
+static int g_spell_nlangs = -1;
+
+/* Fills View > Spell Check Language with the languages Windows has a
+ * dictionary for. */
+static void spell_lang_menu_fill(void)
+{
+    if (!g_spell_menu) return;
+    if (g_spell_nlangs < 0) {
+        g_spell_nlangs = 0;
+        ISpellCheckerFactory *f = NULL;
+        if (SUCCEEDED(CoCreateInstance(&clsid_spell_factory, NULL, CLSCTX_INPROC_SERVER, &iid_spell_factory, (void **)&f)) && f) {
+            IEnumString *e = NULL;
+            if (SUCCEEDED(f->lpVtbl->get_SupportedLanguages(f, &e)) && e) {
+                LPOLESTR s = NULL;
+                while (g_spell_nlangs <= IDM_SPELL_LANG_LAST - IDM_SPELL_LANG_FIRST && e->lpVtbl->Next(e, 1, &s, NULL) == S_OK && s) {
+                    wcsncpy(g_spell_langs[g_spell_nlangs], s, LOCALE_NAME_MAX_LENGTH - 1);
+                    g_spell_langs[g_spell_nlangs][LOCALE_NAME_MAX_LENGTH - 1] = 0;
+                    g_spell_nlangs++;
+                    CoTaskMemFree(s);
+                }
+                e->lpVtbl->Release(e);
+            }
+            f->lpVtbl->Release(f);
+        }
+    }
+    while (GetMenuItemCount(g_spell_menu) > 0) DeleteMenu(g_spell_menu, 0, MF_BYPOSITION);
+    AppendMenuW(g_spell_menu, MF_STRING | (S.spell_lang[0] ? 0 : MF_CHECKED), IDM_SPELL_LANG_AUTO,
+                L"&Automatic (keyboard language)");
+    if (g_spell_nlangs > 0) AppendMenuW(g_spell_menu, MF_SEPARATOR, 0, NULL);
+    for (int i = 0; i < g_spell_nlangs; i++) {
+        WCHAR name[128], item[200];
+        if (!GetLocaleInfoEx(g_spell_langs[i], LOCALE_SLOCALIZEDDISPLAYNAME, name, 128)) wcscpy(name, g_spell_langs[i]);
+        swprintf(item, 200, L"%s (%s)", name, g_spell_langs[i]);
+        AppendMenuW(g_spell_menu, MF_STRING | (_wcsicmp(S.spell_lang, g_spell_langs[i]) == 0 ? MF_CHECKED : 0),
+                    IDM_SPELL_LANG_FIRST + (UINT)i, item);
+    }
+}
+
+static void set_spell_lang(int i)
+{
+    if (g_spell_nlangs < 0) spell_lang_menu_fill(); /* the list, when the menu was never opened */
+    if (i < 0) S.spell_lang[0] = 0;
+    else if (i < g_spell_nlangs) wcscpy(S.spell_lang, g_spell_langs[i]);
+    settings_save(&S);
+    if (g_speller) g_speller->lpVtbl->Release(g_speller);
+    g_speller = NULL;
+    g_speller_tried = 0;
+    spell_cache_clear();
+    InvalidateRect(g_edit, NULL, FALSE);
+    InvalidateRect(g_prev, NULL, FALSE);
+    WCHAR msg[160];
+    if (S.spell_lang[0]) swprintf(msg, 160, L"Spell check language: %s (%d available)", S.spell_lang, g_spell_nlangs);
+    else swprintf(msg, 160, L"Spell check language: automatic (%d available)", g_spell_nlangs < 0 ? 0 : g_spell_nlangs);
+    show_notice(msg);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Context menu of both views                                               */
+/* ------------------------------------------------------------------------ */
+
+/* A misspelled word is replaced like typing would: in the Read view inside
+ * its block, keeping its formatting. */
+static void spell_replace(HWND h, LONG ws, LONG we, const WCHAR *with)
+{
+    set_sel(h, ws, we);
+    if (h != g_prev) {
+        SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)with);
+        return;
+    }
+    if (g_raw_line >= 0) {
+        if (raw_edit_allowed(0)) SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)with);
+        return;
+    }
+    LONG sa, sb;
+    int k2, k = edit_target(&sa, &sb, &k2);
+    if (k >= 0 && k2 == k && g_blk[k].editable) native_replace(with, k);
+}
+
+/* Phase hook: commands that depend on the block under the caret (a table's
+ * rows and columns, say) are added to the context menu here. */
+static void context_menu_extend(HMENU m, HWND h, LONG cp)
+{
+    (void)h;
+    (void)cp;
+    int ok = 0;
+    if (!caret_in_table(&ok)) return;
+    HMENU t = CreatePopupMenu();
+    if (!t) return;
+    UINT f = ok ? 0 : MF_GRAYED; /* tables inside quotes and lists are left alone */
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_ROW_ABOVE, L"Insert Row &Above");
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_ROW_BELOW, L"Insert Row &Below");
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_COL_LEFT, L"Insert Column &Left");
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_COL_RIGHT, L"Insert Column &Right");
+    AppendMenuW(t, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_DEL_ROW, L"Delete Ro&w");
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_DEL_COL, L"Delete Colu&mn");
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_DEL_TABLE, L"Delete &Table");
+    AppendMenuW(t, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_ALIGN_LEFT, L"Align Column Le&ft");
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_ALIGN_CENTER, L"Align Column &Center");
+    AppendMenuW(t, MF_STRING | f, IDM_TBL_FIRST + MD_TABLE_ALIGN_RIGHT, L"Align Column R&ight");
+    AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)t, L"Ta&ble");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+}
+
+static void menu_add(HMENU m, UINT id, const WCHAR *text, int enabled)
+{
+    AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED), id, text);
+}
+
+/* sx, sy: screen point of a right click, or -1, -1 for the keyboard (the
+ * menu opens at the caret). */
+static void show_context_menu(HWND h, int sx, int sy)
+{
+    int read = h == g_prev;
+    CHARRANGE cr = get_sel(h);
+    LONG cp;
+    POINT pt = {sx, sy};
+    if (sx == -1 && sy == -1) {
+        cp = cr.cpMax;
+        POINTL p = {0, 0};
+        SendMessageW(h, EM_POSFROMCHAR, (WPARAM)&p, cp);
+        pt.x = p.x;
+        pt.y = p.y + S_(22);
+        ClientToScreen(h, &pt);
+    } else {
+        POINT c = pt;
+        ScreenToClient(h, &c);
+        POINTL pl = {c.x, c.y};
+        cp = (LONG)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&pl);
+        if (cp < cr.cpMin || cp > cr.cpMax) { /* a right click elsewhere moves the caret there first */
+            LONG rs, re;
+            if (!read || g_raw_line < 0 || (raw_bounds(&rs, &re) && cp >= rs && cp <= re)) {
+                set_sel(h, cp, cp);
+                cr = get_sel(h);
+            }
+        }
+        SetFocus(h);
+    }
+
+    HMENU m = CreatePopupMenu(), para = CreatePopupMenu();
+    if (!m || !para) {
+        if (m) DestroyMenu(m);
+        if (para) DestroyMenu(para);
+        return;
+    }
+    /* spelling suggestions for the word under the pointer */
+    WCHAR word[80], *sugg[5];
+    int ns = 0;
+    LONG ws = 0, we = 0;
+    int bad = spell_word_at(h, cp, &ws, &we, word, 80);
+    if (bad) {
+        IEnumString *e = NULL;
+        if (speller() && SUCCEEDED(g_speller->lpVtbl->Suggest(g_speller, word, &e)) && e) {
+            LPOLESTR s = NULL;
+            while (ns < 5 && e->lpVtbl->Next(e, 1, &s, NULL) == S_OK && s) {
+                sugg[ns] = _wcsdup(s);
+                CoTaskMemFree(s);
+                if (sugg[ns]) {
+                    WCHAR item[160];
+                    size_t k = 0;
+                    for (const WCHAR *q = sugg[ns]; *q && k + 2 < 160; q++) { /* & would be a mnemonic */
+                        if (*q == '&') item[k++] = '&';
+                        item[k++] = *q;
+                    }
+                    item[k] = 0;
+                    MENUITEMINFOW mi;
+                    memset(&mi, 0, sizeof mi);
+                    mi.cbSize = sizeof mi;
+                    mi.fMask = MIIM_ID | MIIM_STRING | MIIM_STATE;
+                    mi.wID = IDM_SPELL_FIRST + (UINT)ns;
+                    mi.dwTypeData = item;
+                    mi.fState = ns == 0 ? MFS_DEFAULT : 0; /* the best guess in bold */
+                    InsertMenuItemW(m, (UINT)ns, TRUE, &mi);
+                    ns++;
+                }
+            }
+            e->lpVtbl->Release(e);
+        }
+        if (ns == 0) menu_add(m, 0, L"(No spelling suggestions)", 0);
+        menu_add(m, IDM_SPELL_ADD, L"A&dd to Dictionary", 1);
+        menu_add(m, IDM_SPELL_IGNORE, L"I&gnore", 1);
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    }
+
+    int sel = cr.cpMin != cr.cpMax;
+    int can_undo = SendMessageW(g_edit, EM_CANUNDO, 0, 0) || (read && SendMessageW(g_prev, EM_CANUNDO, 0, 0));
+    int can_redo = SendMessageW(g_edit, EM_CANREDO, 0, 0) || (read && SendMessageW(g_prev, EM_CANREDO, 0, 0));
+    int can_paste = IsClipboardFormatAvailable(CF_UNICODETEXT);
+    menu_add(m, IDM_UNDO, L"&Undo\tCtrl+Z", can_undo);
+    menu_add(m, IDM_REDO, L"&Redo\tCtrl+Y", can_redo);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    menu_add(m, IDM_CUT, L"Cu&t\tCtrl+X", sel);
+    menu_add(m, IDM_COPY, L"&Copy\tCtrl+C", sel);
+    menu_add(m, IDM_PASTE, L"&Paste\tCtrl+V", can_paste);
+    menu_add(m, IDM_PASTE_PLAIN, L"Paste as Plain Te&xt\tCtrl+Shift+V", can_paste);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    menu_add(m, IDM_SELALL, L"Select &All\tCtrl+A", 1);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    menu_add(m, IDM_BOLD, L"&Bold\tCtrl+B", 1);
+    menu_add(m, IDM_ITALIC, L"&Italic\tCtrl+I", 1);
+    menu_add(m, IDM_STRIKE, L"&Strikethrough\tCtrl+Shift+X", 1);
+    menu_add(m, IDM_CODE, L"Inline C&ode\tCtrl+`", 1);
+    menu_add(m, IDM_LINK, L"&Link...\tCtrl+K", 1);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    context_menu_extend(m, h, cp);
+    menu_add(para, IDM_H1, L"Heading &1\tCtrl+1", 1);
+    menu_add(para, IDM_H2, L"Heading &2\tCtrl+2", 1);
+    menu_add(para, IDM_H3, L"Heading &3\tCtrl+3", 1);
+    AppendMenuW(para, MF_SEPARATOR, 0, NULL);
+    menu_add(para, IDM_BULLET, L"B&ulleted List\tCtrl+Shift+8", 1);
+    menu_add(para, IDM_NUMBERED, L"&Numbered List\tCtrl+Shift+7", 1);
+    menu_add(para, IDM_TASK, L"&Task List\tCtrl+Shift+9", 1);
+    menu_add(para, IDM_QUOTE, L"&Quote\tCtrl+Shift+Q", 1);
+    AppendMenuW(para, MF_SEPARATOR, 0, NULL);
+    menu_add(para, IDM_CODEBLOCK, L"Code Bloc&k\tCtrl+Shift+`", 1);
+    menu_add(para, IDM_TABLE, L"T&able...", 1);
+    menu_add(para, IDM_HR, L"&Horizontal Rule", 1);
+    AppendMenuW(para, MF_SEPARATOR, 0, NULL);
+    menu_add(para, IDM_MOVE_UP, L"Move Block U&p\tAlt+Up", 1);
+    menu_add(para, IDM_MOVE_DOWN, L"Move Block Do&wn\tAlt+Down", 1);
+    AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)para, L"Pa&ragraph");
+
+    set_menu_theme(g_dark);
+    int cmd = (int)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, g_main, NULL);
+    DestroyMenu(m); /* destroys the submenu too */
+    if (cmd >= IDM_SPELL_FIRST && cmd < IDM_SPELL_FIRST + ns) {
+        spell_replace(h, ws, we, sugg[cmd - IDM_SPELL_FIRST]);
+    } else if ((cmd == IDM_SPELL_ADD || cmd == IDM_SPELL_IGNORE) && speller()) {
+        if (cmd == IDM_SPELL_ADD) g_speller->lpVtbl->Add(g_speller, word);
+        else g_speller->lpVtbl->Ignore(g_speller, word);
+        spell_cache_clear();
+        InvalidateRect(h, NULL, FALSE);
+    } else if (cmd) {
+        on_command(cmd);
+    }
+    for (int i = 0; i < ns; i++) free(sugg[i]);
+    SetFocus(h);
+}
+
 static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
 {
     (void)id;
     (void)ref;
     int active = g_raw_line >= 0; /* a block is open as Markdown source */
     if (m == WM_MOUSEWHEEL && wheel_scroll(h, w)) return 0;
+    if (m == WM_PAINT) {
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        spell_paint(h);
+        return r;
+    }
+    if (context_menu_message(h, m, w, l)) return 0;
+    if (slash_message(h, m, w, l)) return 0;
+    if (m == WM_LBUTTONDOWN) g_nav_dir = 0;
 
     if (m == WM_LBUTTONUP) {
         LRESULT r = DefSubclassProc(h, m, w, l);
@@ -5786,6 +8629,16 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
             g_pend_cp = z.cpMin;
             return r;
         }
+        /* a click between blocks or below the last one */
+        if (g_pend_stale) {
+            pend_discard();
+            cr = get_sel(h);
+        }
+        if (caret_dead(cr.cpMin)) {
+            gap_resolve(0);
+            return r;
+        }
+        if (g_pend != -1 && cr.cpMin == g_pend_cp) return r; /* in a new empty paragraph */
         int k = marker_for_cp(cr.cpMin);
         if (k < 0) return r;
         LONG a, b;
@@ -5817,6 +8670,11 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
                 return r;
             }
             case VK_RETURN:
+                if (ctrl && !alt && !shift) { /* Ctrl+Enter: a new paragraph after the block */
+                    g_eat_char = 1;
+                    if (!raw_gap(1, 1)) SetFocus(g_prev);
+                    return 0;
+                }
                 if (ctrl || alt) return 0;
                 if (!raw_edit_allowed(0)) return 0;
                 if (shift || !raw_source_cmd(IDM_RAW_ENTER)) SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)L"\r");
@@ -5864,7 +8722,19 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
             if ((w >= 0x20 || w == '\t') && !raw_edit_allowed(0)) return 0;
             break;
         case WM_PASTE:
-            if (raw_edit_allowed(0)) SendMessageW(h, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+            if (raw_edit_allowed(0)) {
+                char *md = clipboard_html_md(); /* HTML from a web page comes in as Markdown */
+                WCHAR *wm = md ? util_utf8_to_wide(md, -1) : NULL;
+                if (wm) {
+                    for (WCHAR *p = wm; *p; p++)
+                        if (*p == 10) *p = 13;
+                    SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)wm);
+                } else {
+                    SendMessageW(h, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+                }
+                free(wm);
+                free(md);
+            }
             return 0;
         case WM_CUT:
         case WM_CLEAR:
@@ -5890,8 +8760,36 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
         switch (w) {
         case VK_RETURN:
             g_eat_char = 1;
-            if (!ctrl && !alt) wys_enter();
+            if (!ctrl && !alt) {
+                wys_enter();
+            } else if (ctrl && !alt && !shift) {
+                /* Ctrl+Enter in a table or code block: a new paragraph after it */
+                CHARRANGE cr = get_sel(h);
+                int k = marker_for_cp(cr.cpMin);
+                if (k >= 0 && (g_blk[k].kind == BK_ROW || g_blk[k].kind == BK_CODE || g_blk[k].kind == BK_VERBATIM)) {
+                    if (g_pend_stale) pend_discard();
+                    gap_edge(1, 1);
+                }
+            }
             return 0;
+        case VK_UP:
+        case VK_DOWN:
+        case VK_LEFT:
+        case VK_RIGHT:
+        case VK_PRIOR:
+        case VK_NEXT:
+        case VK_HOME:
+        case VK_END: {
+            g_nav_dir = w == VK_DOWN || w == VK_RIGHT || w == VK_NEXT || w == VK_END ? 1 : -1;
+            LONG before = get_sel(h).cpMin;
+            LRESULT r = DefSubclassProc(h, m, w, l);
+            if (!shift && !alt && !g_gap_posted && g_pend != -3 && (w == VK_UP || w == VK_DOWN || w == VK_LEFT || w == VK_RIGHT)) {
+                CHARRANGE cr = get_sel(h);
+                if (cr.cpMin == cr.cpMax && cr.cpMin == before && !ctrl) gap_edge(g_nav_dir, 0); /* could not move on */
+                else gap_cross(before, g_nav_dir);
+            }
+            return r;
+        }
         case VK_BACK:
         case VK_DELETE: {
             if (shift && w == VK_DELETE) { /* Shift+Delete cuts */
@@ -6392,7 +9290,8 @@ static void tree_toggle(void)
     layout();
     if (S.tree_open) {
         tree_sync(1);
-    } else if (focus == g_tree) {
+        outline_rebuild();
+    } else if (focus == g_tree || focus == g_outline) {
         SetFocus(is_read() ? g_prev : g_edit);
     }
     invalidate_chrome();
@@ -6560,12 +9459,279 @@ static LRESULT CALLBACK tree_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR i
 
 static void tree_apply_theme(void)
 {
-    if (!g_tree) return;
-    SetWindowTheme(g_tree, g_dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
-    SendMessageW(g_tree, TVM_SETBKCOLOR, 0, (LPARAM)P.bar_bg);
-    SendMessageW(g_tree, TVM_SETTEXTCOLOR, 0, (LPARAM)P.bar_fg);
-    SendMessageW(g_tree, TVM_SETLINECOLOR, 0, (LPARAM)P.bar_border);
-    InvalidateRect(g_tree, NULL, TRUE);
+    HWND views[2] = {g_tree, g_outline};
+    for (int i = 0; i < 2; i++) {
+        HWND v = views[i];
+        if (!v) continue;
+        SetWindowTheme(v, g_dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+        SendMessageW(v, TVM_SETBKCOLOR, 0, (LPARAM)P.bar_bg);
+        SendMessageW(v, TVM_SETTEXTCOLOR, 0, (LPARAM)P.bar_fg);
+        SendMessageW(v, TVM_SETLINECOLOR, 0, (LPARAM)P.bar_border);
+        InvalidateRect(v, NULL, TRUE);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Outline: the sidebar's second mode lists the document's headings (from   */
+/* the parser, so setext headings count too) as a tree. It follows the      */
+/* caret, and a click goes to the heading in either view.                   */
+/* ------------------------------------------------------------------------ */
+
+static int *g_ol_line, *g_ol_level; /* per heading, in document order */
+static HTREEITEM *g_ol_item;
+static char *g_ol_sig;              /* levels and titles of the list shown */
+
+typedef struct ol_list {
+    int n, cap;
+    int *line, *level;
+    mdbuf titles; /* '\n' separated */
+} ol_list;
+
+static void ol_collect(const md_node *n, ol_list *o)
+{
+    for (const md_node *c = n->first; c; c = c->next) {
+        if (c->type == MD_HEADING) {
+            if (o->n == o->cap) {
+                int cap = o->cap ? o->cap * 2 : 64;
+                int *nl = (int *)realloc(o->line, (size_t)cap * sizeof(int));
+                if (!nl) return;
+                o->line = nl;
+                int *nv = (int *)realloc(o->level, (size_t)cap * sizeof(int));
+                if (!nv) return;
+                o->level = nv;
+                o->cap = cap;
+            }
+            o->line[o->n] = c->line;
+            o->level[o->n] = c->level < 1 ? 1 : c->level > 6 ? 6 : c->level;
+            o->n++;
+            mdbuf_printf(&o->titles, "%d ", c->level);
+            mdbuf t;
+            mdbuf_init(&t);
+            md_plain_text(c, &t);
+            for (size_t i = 0; i < t.len; i++) mdbuf_putc(&o->titles, t.data[i] == '\n' ? ' ' : t.data[i]);
+            mdbuf_free(&t);
+            mdbuf_putc(&o->titles, '\n');
+        } else if (c->first && c->type != MD_TABLE && c->type != MD_PARAGRAPH) {
+            ol_collect(c, o); /* headings inside quotes and lists */
+        }
+    }
+}
+
+static int outline_shown(void) { return g_outline && S.tree_open && S.side_mode == 1; }
+
+static void outline_changed(void)
+{
+    if (outline_shown()) SetTimer(g_main, TIMER_OUTLINE, 300, NULL);
+}
+
+/* The source line of the caret in the view being edited. */
+static int caret_source_line(void)
+{
+    long line = 0;
+    if (is_read()) {
+        LONG a;
+        if (g_raw_line >= 0) {
+            if (!raw_caret_to_source(&a, NULL)) return g_raw_line;
+            para_at(a, NULL, NULL, &line);
+            return (int)line;
+        }
+        CHARRANGE cr = get_sel(g_prev);
+        int k = marker_for_cp(cr.cpMin);
+        return k >= 0 ? g_mline[k] : 0;
+    }
+    CHARRANGE cr = get_sel(g_edit);
+    para_at(cr.cpMax, NULL, NULL, &line);
+    return (int)line;
+}
+
+/* Highlights the heading the caret is under. */
+static void outline_track(void)
+{
+    if (!outline_shown() || g_outline_count == 0) return;
+    int line = caret_source_line(), best = -1;
+    for (int i = 0; i < g_outline_count && g_ol_line[i] <= line; i++) best = i;
+    HTREEITEM want = best >= 0 ? g_ol_item[best] : NULL;
+    if ((HTREEITEM)SendMessageW(g_outline, TVM_GETNEXTITEM, TVGN_CARET, 0) == want) return;
+    g_outline_quiet = 1;
+    SendMessageW(g_outline, TVM_SELECTITEM, TVGN_CARET, (LPARAM)want);
+    if (want) SendMessageW(g_outline, TVM_ENSUREVISIBLE, 0, (LPARAM)want);
+    g_outline_quiet = 0;
+}
+
+/* Lists the headings again (only the line numbers when the headings are
+ * the same as before, so the tree does not flicker while typing). */
+static void outline_rebuild(void)
+{
+    KillTimer(g_main, TIMER_OUTLINE);
+    if (!outline_shown()) return;
+    int len = 0;
+    char *text = editor_utf8(&len);
+    if (!text) return;
+    md_node *doc = md_parse(text, (size_t)len);
+    free(text);
+    ol_list o;
+    memset(&o, 0, sizeof o);
+    mdbuf_init(&o.titles);
+    ol_collect(doc, &o);
+    md_free(doc);
+    const char *sig = o.titles.data ? o.titles.data : "";
+    int was = g_outline_count;
+    if (g_ol_sig && strcmp(g_ol_sig, sig) == 0 && o.n == g_outline_count) {
+        for (int i = 0; i < o.n; i++) g_ol_line[i] = o.line[i];
+    } else {
+        free(g_ol_line);
+        free(g_ol_level);
+        free(g_ol_item);
+        free(g_ol_sig);
+        g_ol_line = o.line;
+        g_ol_level = o.level;
+        o.line = o.level = NULL;
+        g_ol_item = (HTREEITEM *)calloc((size_t)o.n + 1, sizeof(HTREEITEM));
+        g_ol_sig = _strdup(sig);
+        g_outline_count = g_ol_item && g_ol_line ? o.n : 0;
+        int visible = IsWindowVisible(g_outline);
+        if (visible) SendMessageW(g_outline, WM_SETREDRAW, FALSE, 0);
+        g_outline_quiet = 1;
+        SendMessageW(g_outline, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT);
+        HTREEITEM stack[7] = {TVI_ROOT};
+        int lv[7] = {0}, depth = 0;
+        const char *t = sig;
+        for (int i = 0; i < g_outline_count; i++) {
+            const char *e = strchr(t, '\n');
+            const char *s = strchr(t, ' ');
+            s = s && (!e || s < e) ? s + 1 : t;
+            WCHAR *title = util_utf8_to_wide(s, (int)((e ? e : s + strlen(s)) - s));
+            while (depth > 0 && lv[depth] >= g_ol_level[i]) depth--;
+            TVINSERTSTRUCTW ins;
+            memset(&ins, 0, sizeof ins);
+            ins.hParent = stack[depth];
+            ins.hInsertAfter = TVI_LAST;
+            ins.item.mask = TVIF_TEXT | TVIF_PARAM;
+            ins.item.pszText = title && *title ? title : (LPWSTR)L"(untitled heading)";
+            ins.item.lParam = i;
+            g_ol_item[i] = (HTREEITEM)SendMessageW(g_outline, TVM_INSERTITEMW, 0, (LPARAM)&ins);
+            free(title);
+            if (depth < 6) {
+                depth++;
+                stack[depth] = g_ol_item[i];
+                lv[depth] = g_ol_level[i];
+            }
+            t = e ? e + 1 : t + strlen(t);
+        }
+        for (int i = 0; i < g_outline_count; i++) SendMessageW(g_outline, TVM_EXPAND, TVE_EXPAND, (LPARAM)g_ol_item[i]);
+        g_outline_quiet = 0;
+        if (visible) {
+            SendMessageW(g_outline, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(g_outline, NULL, TRUE);
+        }
+    }
+    free(o.line);
+    free(o.level);
+    mdbuf_free(&o.titles);
+    if ((was == 0) != (g_outline_count == 0)) layout(); /* the tree or the "no headings" hint */
+    outline_track();
+}
+
+/* Goes to the heading on source line `line` in the view being edited: at the
+ * top of the view with the caret at its start. */
+static void outline_jump(int line)
+{
+    RECT fr;
+    if (is_read()) {
+        if (g_raw_line >= 0) {
+            POINT none = {0, 0};
+            raw_open(-1, 0, none);
+        }
+        if (g_preview_dirty) render_preview();
+        int k = -1;
+        for (int j = 0; j < g_mcount; j++)
+            if (g_mline[j] == line) {
+                k = j;
+                break;
+            }
+        if (k < 0) k = marker_for_line(line);
+        if (k < 0) return;
+        LONG a, b;
+        if (!blk_range(k, &a, &b)) a = g_mcp[k] + 1;
+        set_sel(g_prev, a, a);
+        SendMessageW(g_prev, EM_GETRECT, 0, (LPARAM)&fr);
+        scroll_so_char_at(g_prev, g_mcp[k], fr.top + S_(4));
+        SetFocus(g_prev);
+    } else {
+        LONG cp = para_start_of_line(line);
+        set_sel(g_edit, cp, cp);
+        SendMessageW(g_edit, EM_GETRECT, 0, (LPARAM)&fr);
+        scroll_so_char_at(g_edit, cp, fr.top + S_(4));
+        SetFocus(g_edit);
+    }
+    update_status();
+}
+
+static LRESULT outline_notify(NMHDR *nh)
+{
+    switch (nh->code) {
+    case NM_CLICK: {
+        TVHITTESTINFO hi;
+        memset(&hi, 0, sizeof hi);
+        DWORD mp = GetMessagePos(); /* where the click was */
+        hi.pt.x = GET_X_LPARAM(mp);
+        hi.pt.y = GET_Y_LPARAM(mp);
+        ScreenToClient(g_outline, &hi.pt);
+        HTREEITEM h = (HTREEITEM)SendMessageW(g_outline, TVM_HITTEST, 0, (LPARAM)&hi);
+        if (!h || (hi.flags & TVHT_ONITEMBUTTON)) return 0;
+        TVITEMW it;
+        memset(&it, 0, sizeof it);
+        it.mask = TVIF_PARAM;
+        it.hItem = h;
+        if (!SendMessageW(g_outline, TVM_GETITEMW, 0, (LPARAM)&it) || it.lParam < 0 || it.lParam >= g_outline_count) return 0;
+        g_outline_quiet = 1;
+        SendMessageW(g_outline, TVM_SELECTITEM, TVGN_CARET, (LPARAM)h);
+        g_outline_quiet = 0;
+        outline_jump(g_ol_line[it.lParam]);
+        return 1;
+    }
+    case TVN_KEYDOWN: {
+        NMTVKEYDOWN *kd = (NMTVKEYDOWN *)nh;
+        if (kd->wVKey != VK_RETURN) return 0;
+        TVITEMW it;
+        memset(&it, 0, sizeof it);
+        it.mask = TVIF_PARAM;
+        it.hItem = (HTREEITEM)SendMessageW(g_outline, TVM_GETNEXTITEM, TVGN_CARET, 0);
+        if (it.hItem && SendMessageW(g_outline, TVM_GETITEMW, 0, (LPARAM)&it) && it.lParam >= 0 &&
+            it.lParam < g_outline_count)
+            outline_jump(g_ol_line[it.lParam]);
+        return 1;
+    }
+    case NM_CUSTOMDRAW: {
+        NMTVCUSTOMDRAW *cd = (NMTVCUSTOMDRAW *)nh;
+        if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+            LPARAM i = cd->nmcd.lItemlParam;
+            int level = i >= 0 && i < g_outline_count ? g_ol_level[i] : 1;
+            cd->clrText = level <= 2 ? P.bar_fg : P.bar_muted;
+            if (cd->nmcd.uItemState & CDIS_SELECTED) cd->clrText = P.bar_fg;
+            if (level == 1) {
+                SelectObject(cd->nmcd.hdc, g_font_bold);
+                return CDRF_NEWFONT;
+            }
+        }
+        return CDRF_DODEFAULT;
+    }
+    }
+    return 0;
+}
+
+/* Shows the files (0) or the outline (1), opening the sidebar if needed. */
+static void set_side_mode(int mode)
+{
+    int was_open = S.tree_open;
+    S.side_mode = mode ? 1 : 0;
+    S.tree_open = 1;
+    settings_save(&S);
+    layout();
+    if (S.side_mode == 0) tree_sync(!was_open);
+    else outline_rebuild();
+    invalidate_chrome();
 }
 
 static void tree_create(HWND parent)
@@ -6581,6 +9747,18 @@ static void tree_create(HWND parent)
     SendMessageW(g_tree, TVM_SETINDENT, (WPARAM)S_(14), 0);
     SetWindowSubclass(g_tree, tree_proc, 1, 0);
     SendMessageW(g_tree, WM_UPDATEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0); /* no dotted focus box */
+
+    g_outline = CreateWindowExW(0, WC_TREEVIEWW, L"",
+                                WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | TVS_HASBUTTONS | TVS_LINESATROOT |
+                                    TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL,
+                                0, 0, 10, 10, parent, NULL, g_inst, NULL);
+    if (!g_outline) return;
+    SendMessageW(g_outline, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+    SendMessageW(g_outline, WM_SETFONT, (WPARAM)g_font_ui, FALSE);
+    SendMessageW(g_outline, TVM_SETITEMHEIGHT, (WPARAM)S_(26), 0);
+    SendMessageW(g_outline, TVM_SETINDENT, (WPARAM)S_(14), 0);
+    SetWindowSubclass(g_outline, tree_proc, 1, 0);
+    SendMessageW(g_outline, WM_UPDATEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
 }
 
 static HWND create_richedit(HWND parent, DWORD style)
@@ -6607,6 +9785,7 @@ static void create_children(HWND hwnd)
     g_tabs[0].edit = g_edit;
     g_tabs[0].tom = g_tom;
     g_tabs[0].enc = ENC_UTF8;
+    g_tabs[0].rec_id = g_rec_next++;
     SetWindowLongPtrW(g_edit, GWLP_ID, 1);
     SetWindowLongPtrW(g_prev, GWLP_ID, 2);
 
@@ -6640,6 +9819,19 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             HMENU file = GetSubMenu(g_menubar, 0);
             g_recent_menu = file ? GetSubMenu(file, 2) : NULL;
+            /* View > Spell Check Language, filled when it opens */
+            HMENU view = GetSubMenu(g_menubar, 3);
+            g_spell_menu = CreatePopupMenu();
+            if (view && g_spell_menu) {
+                int n = GetMenuItemCount(view);
+                for (int i = 0; i < n; i++)
+                    if (GetMenuItemID(view, i) == IDM_SPELLCHECK) {
+                        InsertMenuW(view, (UINT)i + 1, MF_BYPOSITION | MF_POPUP | MF_STRING, (UINT_PTR)g_spell_menu,
+                                    L"Spell Check &Language");
+                        break;
+                    }
+                AppendMenuW(g_spell_menu, MF_STRING, IDM_SPELL_LANG_AUTO, L"&Automatic (keyboard language)");
+            }
         }
         {
             /* The header replaces the caption text and icon (Windows 11 tints
@@ -6673,6 +9865,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
         if ((HWND)lp == g_edit && HIWORD(wp) == EN_CHANGE) {
             update_title();
+            if (g_cur >= 0 && g_cur < g_ntabs) g_tabs[g_cur].rec_dirty = 1;
+            if (!g_rec_off) SetTimer(hwnd, TIMER_RECOVER, 2000, NULL);
+            if (S.auto_save) SetTimer(hwnd, TIMER_AUTOSAVE, 1000, NULL);
+            outline_changed();
             if (g_syncing) return 0; /* the Read view already shows it */
             g_preview_dirty = 1;
             schedule_render();
@@ -6688,10 +9884,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_NOTIFY: {
         NMHDR *nh = (NMHDR *)lp;
         if (g_tree && nh->hwndFrom == g_tree) return tree_notify(nh);
+        if (g_outline && nh->hwndFrom == g_outline) return outline_notify(nh);
         if (nh->hwndFrom == g_edit && nh->code == EN_SELCHANGE) {
             update_status();
+            outline_track();
         } else if (nh->hwndFrom == g_prev && nh->code == EN_SELCHANGE) {
             wys_selchange();
+            if (!g_rendering) outline_track();
         } else if (nh->hwndFrom == g_prev && nh->code == EN_LINK) {
             /* the document is editable, so links open with Ctrl+click */
             ENLINK *el = (ENLINK *)lp;
@@ -6712,6 +9911,15 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hwnd, wp);
         if (wp == TIMER_SYNC) {
             wys_flush();
+        } else if (wp == TIMER_RECOVER) {
+            rec_flush_all();
+        } else if (wp == TIMER_AUTOSAVE) {
+            autosave_all();
+        } else if (wp == TIMER_NOTICE) {
+            g_notice[0] = 0;
+            InvalidateRect(hwnd, &g_rc_bottom, FALSE);
+        } else if (wp == TIMER_OUTLINE) {
+            outline_rebuild();
         } else if (wp == TIMER_WORDS) {
             update_word_count();
             update_status();
@@ -6774,6 +9982,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             tree_head_menu();
             return 0;
         }
+        if (hot == HOT_SIDE_FILES || hot == HOT_SIDE_OUTLINE) {
+            set_side_mode(hot == HOT_SIDE_OUTLINE); /* like the tabs: on press */
+            return 0;
+        }
         if (hot == HOT_SPLIT) {
             g_tree_drag = 1;
             SetCapture(hwnd);
@@ -6811,7 +10023,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             case HOT_THEME: on_command(IDM_THEME_TOGGLE); break;
             case HOT_SAVE: on_command(IDM_SAVEAS); break;
             case HOT_NEWTAB: on_command(IDM_NEW); break;
-            case HOT_SIDEBTN: on_command(IDM_TOGGLE_TREE); break;
+            case HOT_SIDEBTN: tree_toggle(); break;
             case HOT_VER: on_command(IDM_WEBSITE); break;
             case HOT_PATH: show_in_folder(); break;
             default:
@@ -6819,6 +10031,11 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (pressed >= HOT_FMT && pressed < HOT_FMT + FMT_COUNT) {
                     /* the command works on the selection in the view being
                        edited, which keeps the keyboard focus */
+                    if (g_fmt[pressed - HOT_FMT].id == IDM_TABLE) { /* the size picker opens below the button */
+                        g_grid_anchor = g_rc_fbtn[pressed - HOT_FMT];
+                        MapWindowPoints(g_main, NULL, (POINT *)&g_grid_anchor, 2);
+                        g_grid_anchor_set = 1;
+                    }
                     on_command(g_fmt[pressed - HOT_FMT].id);
                     SetFocus(is_read() ? g_prev : g_edit);
                 }
@@ -6887,6 +10104,15 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         on_update_result((update_result *)lp);
         return 0;
 
+    case WM_APP_SLASH:
+        slash_update();
+        return 0;
+
+    case WM_APP_GAP:
+        g_gap_posted = 0;
+        if (GetKeyState(VK_LBUTTON) >= 0) gap_resolve(g_nav_dir);
+        return 0;
+
     case WM_APP_TREE: {
         WCHAR *path = (WCHAR *)lp;
         if (path) open_file(path);
@@ -6895,7 +10121,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_ACTIVATEAPP:
+        if (!wp) slash_close();
         if (wp) tree_sync(1); /* files may have changed meanwhile */
+        else if (S.auto_save) autosave_all(); /* Auto Save also when the window loses focus */
         break;
 
     case WM_APP_IMAGES: {
@@ -6929,6 +10157,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_INITMENUPOPUP:
         if ((HMENU)wp == g_recent_menu) rebuild_recent_menu();
+        if ((HMENU)wp == g_spell_menu) spell_lang_menu_fill();
         update_menu();
         return 0;
 
@@ -6938,6 +10167,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_CLOSE:
         if (!confirm_close_all()) return 0;
+        rec_remove_all(); /* every unsaved document was saved or given up on purpose */
         save_session();
         S.placement.length = sizeof S.placement;
         if (GetWindowPlacement(hwnd, &S.placement)) S.has_placement = 1;
@@ -7057,6 +10287,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show)
     WCHAR file_full[DOMDLY_PATH_MAX] = L"";
     if (file) GetFullPathNameW(file, DOMDLY_PATH_MAX, file_full, NULL);
     const WCHAR *pdf_out = argv ? flag_value(argc, argv, L"--pdf") : NULL;
+    g_rec_off = pdf_out != NULL; /* a conversion has nothing to recover */
     if (!pdf_out && !(argv && has_flag(argc, argv, L"--portable")) && inst_startup_offer(&S, file ? file_full : NULL)) {
         LocalFree(argv);
         OleUninitialize();
@@ -7086,6 +10317,16 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show)
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = TEXT_CLASS;
     RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = grid_proc;
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = GRID_CLASS;
+    wc.style = CS_DROPSHADOW;
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = slash_proc;
+    wc.lpszClassName = SLASH_CLASS;
+    RegisterClassExW(&wc);
+    wc.style = 0;
 
     wc.lpfnWndProc = drop_proc;
     wc.hbrBackground = NULL;
@@ -7139,7 +10380,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show)
     }
     if (file) open_file(file_full);
     else if (active >= 0) tab_activate(active);
-    if (restore || !file) {
+    /* documents of a Domdly that crashed or lost power come back unsaved */
+    int keep = g_cur;
+    g_bulk_open = 1;
+    int recovered = rec_restore();
+    g_bulk_open = 0;
+    if (recovered && keep >= 0 && keep < g_ntabs && (file || active >= 0)) tab_activate(keep);
+    if (restore || !file || recovered) {
         g_preview_dirty = 1;
         after_load();
     }

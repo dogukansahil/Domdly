@@ -14,6 +14,28 @@ Every change that reaches `main` is listed under *Unreleased* first. A release m
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30
+
+### Added
+
+- Tables: a Table button on the formatting toolbar opens an 8 by 8 grid; pick the size with the mouse or the arrow keys and the table is inserted as its own block with the first header cell selected. *Table...* in the Format menu, the context menu and the slash menu open the same picker. Windows and Linux.
+- Table commands: with the caret in a table, the context menu offers *Insert Row Above/Below*, *Insert Column Left/Right*, *Delete Row*, *Delete Column*, *Delete Table* and *Align Column Left/Center/Right*. Each is one undo step and the caret lands in the new or nearest cell. Tab and Shift+Tab move between cells in the Edit view too, and Tab in the last cell adds a row. Windows (both views) and Linux (Edit view).
+- Context menu on right click, the Menu key and Shift+F10: undo and redo, clipboard commands, *Paste as Plain Text* (`Ctrl+Shift+V`), formatting, a Paragraph submenu and the table commands. Windows and Linux.
+- Slash commands: typing `/` at the start of an empty line opens a small menu of headings, lists, quote, code block, table, horizontal rule, picture and link. Typing filters it, Enter or Tab applies, Esc closes it and keeps what was typed. Windows (both views) and Linux (Edit view).
+- `Alt+Up` and `Alt+Down` move the block under the caret (a paragraph, heading, code block, table or quote, or a list item with its sub-items) past its neighbour. One undo step. Windows and Linux.
+- Pasting from web pages, Word and Google Docs keeps the structure: HTML on the clipboard is turned into Markdown headings, emphasis, links, pictures, lists, quotes, code and tables (`md_from_html()` in the new core module `html2md.c`). `Ctrl+Shift+V` pastes plain text. Windows and Linux.
+- Outline: the sidebar has a *Files | Outline* switch. The outline lists the headings of the document, follows the caret and jumps to a heading on a click. `Ctrl+Shift+O` opens it. Windows and Linux.
+- Crash recovery: unsaved changes are copied to a recovery folder a few seconds after typing stops (`%LOCALAPPDATA%\Domdly\Recovery` on Windows, `~/.local/state/domdly/recovery` on Linux) and reopened after a crash or power loss, with a note in the status bar. Windows and Linux.
+- *Auto Save* in the File menu (off by default): documents that have a file are saved a second after typing stops and when the window loses focus. Windows and Linux.
+- Printing with `Ctrl+P` or *Print...* in the File menu, with the same layout as the PDF export. Windows and Linux.
+- Windows: spell checking with the dictionaries of Windows, with red wavy underlines in both views (code, links and file names are left alone), suggestions, *Add to Dictionary* and *Ignore* in the context menu. *Spell Check* and *Spell Check Language* in the View menu.
+- Core module `md_edit.c`: table creation and editing, cell lookup and block moving for every front end, with tests.
+
+### Fixed
+
+- Windows: in the Read view there was no way to write after a table, code block, horizontal rule or picture at the end of the document, before one at the start, or between two of them. Clicking below the last block, `Ctrl+End`, the arrow keys at the edge of such a block, or `Ctrl+Enter` inside a table or code block now open a new empty paragraph there, as in a word processor. Left empty, it disappears again.
+- Linux: formatting commands, pastes and table edits are each one undo step.
+
 ## [1.1.2] - 2026-11-27
 
 ### Fixed

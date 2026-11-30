@@ -29,6 +29,9 @@ BEGIN
         MENUITEM "Save &As (Markdown, PDF, HTML)...\tCtrl+Shift+S", IDM_SAVEAS
         MENUITEM "Export as &PDF...\tCtrl+Shift+P", IDM_EXPORT_PDF
         MENUITEM "&Export as HTML...\tCtrl+Shift+E", IDM_EXPORT_HTML
+        MENUITEM "P&rint...\tCtrl+P",                IDM_PRINT
+        MENUITEM SEPARATOR
+        MENUITEM "Auto Sa&ve",                       IDM_AUTOSAVE
         MENUITEM SEPARATOR
         MENUITEM "&Close Tab\tCtrl+W",               IDM_CLOSE_TAB
         MENUITEM "Reopen Closed &Tab\tCtrl+Shift+T",  IDM_REOPEN_TAB
@@ -45,6 +48,7 @@ BEGIN
         MENUITEM "Cu&t\tCtrl+X",                     IDM_CUT
         MENUITEM "&Copy\tCtrl+C",                    IDM_COPY
         MENUITEM "&Paste\tCtrl+V",                   IDM_PASTE
+        MENUITEM "Paste as Plain Te&xt\tCtrl+Shift+V", IDM_PASTE_PLAIN
         MENUITEM "Copy Document as &HTML",           IDM_COPY_HTML
         MENUITEM SEPARATOR
         MENUITEM "Select &All\tCtrl+A",              IDM_SELALL
@@ -72,8 +76,11 @@ BEGIN
         MENUITEM "&Task List\tCtrl+Shift+9",         IDM_TASK
         MENUITEM SEPARATOR
         MENUITEM "Code Bloc&k\tCtrl+Shift+`",        IDM_CODEBLOCK
-        MENUITEM "T&able",                           IDM_TABLE
+        MENUITEM "T&able...",                        IDM_TABLE
         MENUITEM "&Horizontal Rule",                 IDM_HR
+        MENUITEM SEPARATOR
+        MENUITEM "Move Block U&p\tAlt+Up",           IDM_MOVE_UP
+        MENUITEM "Move Block Do&wn\tAlt+Down",       IDM_MOVE_DOWN
     END
     POPUP "&View"
     BEGIN
@@ -82,6 +89,7 @@ BEGIN
         MENUITEM "&Switch Edit / Read\tCtrl+E",      IDM_TOGGLE_MODE
         MENUITEM SEPARATOR
         MENUITEM "&Files Sidebar\tCtrl+Shift+B",     IDM_TOGGLE_TREE
+        MENUITEM "&Outline\tCtrl+Shift+O",           IDM_OUTLINE
         MENUITEM "Formatting &Toolbar",              IDM_TOGGLE_FMTBAR
         MENUITEM "Open F&older in Sidebar...",       IDM_TREE_FOLDER
         MENUITEM SEPARATOR
@@ -95,6 +103,7 @@ BEGIN
             MENUITEM "Switch Light / Dark\tCtrl+Shift+L", IDM_THEME_TOGGLE
         END
         MENUITEM "&Word Wrap\tAlt+Z",                IDM_WORDWRAP
+        MENUITEM "S&pell Check",                     IDM_SPELLCHECK
         MENUITEM SEPARATOR
         MENUITEM "Zoom &In\tCtrl+Plus",              IDM_ZOOM_IN
         MENUITEM "Zoom O&ut\tCtrl+Minus",            IDM_ZOOM_OUT
@@ -129,6 +138,11 @@ BEGIN
     "S",        IDM_SAVEAS,       VIRTKEY, CONTROL, SHIFT
     "E",        IDM_EXPORT_HTML,  VIRTKEY, CONTROL, SHIFT
     "P",        IDM_EXPORT_PDF,   VIRTKEY, CONTROL, SHIFT
+    "P",        IDM_PRINT,        VIRTKEY, CONTROL
+    "V",        IDM_PASTE_PLAIN,  VIRTKEY, CONTROL, SHIFT
+    "O",        IDM_OUTLINE,      VIRTKEY, CONTROL, SHIFT
+    VK_UP,      IDM_MOVE_UP,      VIRTKEY, ALT
+    VK_DOWN,    IDM_MOVE_DOWN,    VIRTKEY, ALT
     "F",        IDM_FIND,         VIRTKEY, CONTROL
     VK_F3,      IDM_FINDNEXT,     VIRTKEY
     "H",        IDM_REPLACE,      VIRTKEY, CONTROL

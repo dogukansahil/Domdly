@@ -34,6 +34,14 @@
 - **One page, two views.** *Edit* shows the Markdown source, *Read* shows the formatted document. Switch with <kbd>Ctrl</kbd>+<kbd>E</kbd> or the Edit / Read switch in the status bar; the block you were looking at stays in the same place on screen
 - **Edit like a document.** The Read view is a word processor for your Markdown: type into headings, paragraphs, lists, quotes, tables and code blocks without ever seeing a `#` or `**`. Bold text stays bold while you keep typing, a table stays a table. <kbd>Ctrl</kbd>+<kbd>B</kbd>, <kbd>Ctrl</kbd>+<kbd>I</kbd>, the heading and list shortcuts, Enter, Backspace, Tab between table cells, copy, paste and undo work as in a word processor, and a click on a check box ticks it. Domdly writes every change back as clean Markdown and leaves the blocks you did not touch exactly as they were. Pasted text is read as Markdown. Blocks with pictures or HTML open as Markdown source when clicked
 - **Tabs.** Open as many documents as you like, each with its own undo history and position. <kbd>Ctrl</kbd>+<kbd>T</kbd> opens a tab, <kbd>Ctrl</kbd>+<kbd>W</kbd> closes it (on the last, empty tab it closes the window) and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> brings closed tabs back (a file that was moved or deleted in the meantime is skipped), <kbd>Ctrl</kbd>+<kbd>Tab</kbd> moves between them, a middle click closes one. Opening a file from Explorer while Domdly runs adds a tab instead of a second window, and the open tabs come back the next time Domdly starts
+- **Tables without typing pipes.** The table button on the toolbar opens a grid: pick the size and the table is there. Right-click a cell to insert or delete rows and columns, delete the table or align a column. <kbd>Tab</kbd> moves to the next cell, and <kbd>Tab</kbd> in the last cell adds a row
+- **Slash commands.** Type <kbd>/</kbd> at the start of an empty line for a menu of headings, lists, quote, code block, table, rule, picture and link; keep typing to filter it
+- **Move blocks.** <kbd>Alt</kbd>+<kbd>Up</kbd> and <kbd>Alt</kbd>+<kbd>Down</kbd> move the paragraph, heading, table, code block or list item (with its sub-items) under the caret past its neighbour
+- **Paste from the web and Word.** Copied web pages, Word and Google Docs text arrive as Markdown, headings, links, lists and tables included. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> pastes plain text
+- **Room after the last block.** Click below a table, code block or picture at the end of the document (or press <kbd>Down</kbd>) and a new paragraph opens there, as in a word processor
+- **Never lose work.** Unsaved changes are copied to a recovery folder a few seconds after you stop typing and come back after a crash or power cut. *File > Auto Save* saves documents that have a file on their own
+- **Spell check** on Windows with the dictionaries that come with Windows: red wavy underlines, suggestions and *Add to Dictionary* on right click; code and links are left alone. Choose the language in *View > Spell Check Language*
+- **Outline.** The sidebar switches between *Files* and *Outline* (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>): the headings of the document, a click away
 - **Files sidebar.** A slim tree of the folder that holds the open document, on the left. It stays out of the way: closed until you open it with the button next to the menu or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd>, and Domdly remembers whether it was open and how wide. One click opens a Markdown file in a tab or a folder in place, other files open with their usual program on a double click. The folder follows the active tab, or click its name to pin any folder. Hidden files stay hidden, and the list refreshes when you come back to the window
 - **Save as Markdown or PDF.** The *Save as* button in the header (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>) saves the document anywhere as Markdown, or a copy as PDF, HTML or plain text. PDF files are written by the *Microsoft Print to PDF* printer that comes with Windows, pictures included
 - **Three themes in one button.** The button in the bottom-right corner cycles through *Light* (sun), *Dark navy* (half sun, half moon) and *Night* (moon, pure black), or use <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>. *View > Theme* can also follow the Windows setting
@@ -45,7 +53,8 @@
 - Local images (PNG, JPEG, GIF, BMP) shown inline, paths relative to the document
 - Clickable links: web links open in your browser, links to other `.md` files open in Domdly, `#heading` links jump inside the document
 - Formatting shortcuts, automatic list continuation, find and replace
-- Export to PDF or to a self-contained HTML page, or copy the document as HTML
+- Print (<kbd>Ctrl</kbd>+<kbd>P</kbd>), export to PDF or to a self-contained HTML page, or copy the document as HTML
+- A context menu on right click with clipboard, formatting, paragraph and table commands
 - Keeps the file's line endings (LF or CRLF) and saves as UTF-8; reads UTF-8, UTF-16 and ANSI files
 - Recent files, zoom, word wrap; the menu opens from the header button or with <kbd>Alt</kbd>
 - **Updates on your terms.** The version number in the header opens the project on GitHub, and *Help > Check for Updates on GitHub* asks GitHub for the latest release only when you pick it. Domdly never checks on its own, never downloads or installs anything and sends nothing but the request itself
@@ -72,7 +81,7 @@ Domdly does not take over the `.md` file type if another program already owns it
 Download `domdly_<version>_amd64.deb` from the [latest release](https://github.com/dogukansahil/Domdly/releases/latest) and install it:
 
 ```sh
-sudo apt install ./domdly_1.1.2_amd64.deb
+sudo apt install ./domdly_1.2.0_amd64.deb
 ```
 
 Domdly then appears in the applications menu and in *Open With* for Markdown files. `sudo apt remove domdly` removes it. Settings and open tabs are kept in `~/.config/domdly/`.
@@ -81,7 +90,7 @@ Domdly then appears in the applications menu and in *Open With* for Markdown fil
   <img src="docs/images/linux.png" alt="Domdly on Linux (Debian 13, GTK 3) with the files sidebar, showing HTML inside a Markdown file" width="720">
 </p>
 
-The Linux version is built on GTK 3, the toolkit of the Debian desktop, and has tabs, the Edit and Read views (`Ctrl+E`), the three themes, Save as Markdown, PDF or HTML, drag and drop, one window for every file you open and the same shortcuts as on Windows. Editing directly in the Read view, as in a word processor, is Windows only for now: on Linux the Read view is for reading and text is changed in the Edit view. The Linux build is tested on Debian 13 (trixie) with GTK 3.24: building, installing the package, the views, themes, tabs, reopening closed tabs, HTML and PDF export.
+The Linux version is built on GTK 3, the toolkit of the Debian desktop, and has tabs, the Edit and Read views (`Ctrl+E`), the three themes, Save as Markdown, PDF or HTML, drag and drop, one window for every file you open and the same shortcuts as on Windows. Editing directly in the Read view, as in a word processor, is Windows only for now: on Linux the Read view is for reading and text is changed in the Edit view, where the table picker and table commands, slash commands, block moving, HTML paste, the outline, printing, crash recovery and Auto Save work as on Windows. Spell checking is Windows only, because GTK 3 has none built in. The Linux build is tested on Debian 13 (trixie) with GTK 3.24: building, installing the package, the views, themes, tabs, reopening closed tabs, HTML and PDF export.
 
 ### Command line
 
@@ -113,6 +122,9 @@ Domdly.exe --uninstall [--quiet]  remove an installation
 | Files sidebar | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> | Refresh the sidebar (when focused) | <kbd>F5</kbd> |
 | Word wrap | <kbd>Alt</kbd>+<kbd>Z</kbd> | Undo / redo | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> |
 | Cut / copy / paste | <kbd>Ctrl</kbd>+<kbd>X</kbd> / <kbd>C</kbd> / <kbd>V</kbd> | Select all | <kbd>Ctrl</kbd>+<kbd>A</kbd> |
+| Paste as plain text | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> | Move block up / down | <kbd>Alt</kbd>+<kbd>Up</kbd> / <kbd>Down</kbd> |
+| Print | <kbd>Ctrl</kbd>+<kbd>P</kbd> | Outline | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> |
+| Slash commands (empty line) | <kbd>/</kbd> | New paragraph after a table or code block | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> |
 
 Pressing <kbd>Enter</kbd> inside a list continues it; pressing it again on an empty item ends the list. The formatting toolbar under the tabs runs the same commands with one click (hide it with *Formatting Toolbar* in the View menu). Formatting commands toggle: applying bold to bold text removes it. In the Read view, formatting commands apply to the block being edited. Hovering over a status bar control shows its shortcut.
 
@@ -156,7 +168,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the code is organised a
 
 ```text
 src/
-  core/               portable C99: parser, HTML renderer, RTF renderer
+  core/               portable C99: parser, HTML and RTF renderers, Markdown
+                      writer, table and block editing, HTML to Markdown
   platform/win32/     Windows front end, installer, resources
   platform/gtk/       Linux front end (GTK 3)
 packaging/linux/      desktop entry for the Debian package
@@ -179,7 +192,11 @@ build.bat / build.sh  build scripts
 - [x] Self-installing executable
 - [ ] Syntax coloring in the Edit view
 - [x] PDF export
-- [ ] Printing
+- [x] Printing
+- [x] Table picker and table commands, slash commands, block moving
+- [x] Paste from web pages and Word as Markdown
+- [x] Outline, crash recovery and Auto Save
+- [x] Spell checking (Windows)
 - [x] Linux front end (GTK 3, Debian package)
 - [ ] Editing in the Read view on Linux
 - [ ] macOS front end

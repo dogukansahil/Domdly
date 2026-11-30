@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 CC="${CC:-cc}"
 CFLAGS="${CFLAGS:--O2 -Wall -Wextra}"
 OUT=build/linux
-CORE="src/core/mdbuf.c src/core/markdown.c src/core/render_html.c src/core/render_rtf.c src/core/md_write.c src/core/md_html.c"
+CORE="src/core/mdbuf.c src/core/markdown.c src/core/render_html.c src/core/render_rtf.c src/core/md_write.c src/core/md_html.c src/core/md_edit.c src/core/html2md.c"
 VERSION=$(sed -n 's/^#define DOMDLY_VERSION_STR *"\(.*\)"/\1/p' src/version.h)
 MODE="${1:-app}"
 

@@ -15,6 +15,10 @@
 #include "core/render_rtf.h"
 #include "core/md_write.h"
 #include "core/md_html.h"
+#include "core/md_edit.h"
+#include "core/html2md.h"
+
+#include <stdlib.h>
 
 typedef struct test_case {
     const char *name;
@@ -299,7 +303,7 @@ static void dump(const md_node *n, mdbuf *o)
 
 static int run_html_tests(void)
 {
-    static const char *cases[][2] = {
+    static const char *hcases[][2] = {
         {"<p align=\"center\">\n  <img src=\"logo.png\" alt=\"Logo\">\n</p>\n",
          "DOC{HTML{P^{IMG(logo.png){T\"Logo\"}}}}"},
         {"<div><b>Bold</b> and <a href=\"https://x.y\">link</a><br>next</div>\n",
@@ -314,14 +318,14 @@ static int run_html_tests(void)
         {"<h2 align=\"center\">Title &amp; more</h2>\n", "DOC{HTML{H2^{T\"Title & more\"}}}"},
     };
     int ok = 1;
-    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        md_node *doc = md_parse(cases[i][0], strlen(cases[i][0]));
+    for (size_t i = 0; i < sizeof hcases / sizeof hcases[0]; i++) {
+        md_node *doc = md_parse(hcases[i][0], strlen(hcases[i][0]));
         md_expand_html(doc);
         mdbuf o;
         mdbuf_init(&o);
         dump(doc, &o);
-        if (!o.data || strcmp(o.data, cases[i][1]) != 0) {
-            printf("FAIL: html %u\n  want: %s\n  got:  %s\n", (unsigned)i, cases[i][1], o.data ? o.data : "");
+        if (!o.data || strcmp(o.data, hcases[i][1]) != 0) {
+            printf("FAIL: html %u\n  want: %s\n  got:  %s\n", (unsigned)i, hcases[i][1], o.data ? o.data : "");
             ok = 0;
         }
         mdbuf_free(&o);
@@ -382,6 +386,449 @@ static int run_raw_test(void)
     return ok && raw_ok;
 }
 
+/* ---- Source editing helpers: md_edit.h -------------------------------------- */
+
+static size_t g_passed, g_total;
+
+static void count(int ok)
+{
+    g_total++;
+    if (ok) g_passed++;
+}
+
+static int same_str(const char *got, const char *want)
+{
+    if (!got || !want) return got == want;
+    return strcmp(got, want) == 0;
+}
+
+typedef struct table_case {
+    const char *name, *in;
+    md_table_op op;
+    int row, col;
+    const char *want; /* NULL: refused */
+    int want_row, want_col;
+} table_case;
+
+#define T1 "a | b\n:-:|--:\n1 | `x\\|y`\n3"
+
+static void run_table_tests(void)
+{
+    static const table_case tc[] = {
+        {"row above", T1, MD_TABLE_ROW_ABOVE, 2, 1,
+         "| a | b |\n| :---: | ---: |\n| 1 | `x\\|y` |\n|  |  |\n| 3 |  |", 2, 1},
+        {"row above header", T1, MD_TABLE_ROW_ABOVE, 0, 1,
+         "| a | b |\n| :---: | ---: |\n|  |  |\n| 1 | `x\\|y` |\n| 3 |  |", 1, 1},
+        {"row below last", T1, MD_TABLE_ROW_BELOW, 2, 0,
+         "| a | b |\n| :---: | ---: |\n| 1 | `x\\|y` |\n| 3 |  |\n|  |  |", 3, 0},
+        {"row below header", T1, MD_TABLE_ROW_BELOW, 0, 0,
+         "| a | b |\n| :---: | ---: |\n|  |  |\n| 1 | `x\\|y` |\n| 3 |  |", 1, 0},
+        {"col left", T1, MD_TABLE_COL_LEFT, 1, 0,
+         "|  | a | b |\n| --- | :---: | ---: |\n|  | 1 | `x\\|y` |\n|  | 3 |  |", 1, 0},
+        {"col right", T1, MD_TABLE_COL_RIGHT, 1, 1,
+         "| a | b |  |\n| :---: | ---: | --- |\n| 1 | `x\\|y` |  |\n| 3 |  |  |", 1, 2},
+        {"col right middle", T1, MD_TABLE_COL_RIGHT, 0, 0,
+         "| a |  | b |\n| :---: | --- | ---: |\n| 1 |  | `x\\|y` |\n| 3 |  |  |", 0, 1},
+        {"delete header", T1, MD_TABLE_DEL_ROW, 0, 1, "| 1 | `x\\|y` |\n| :---: | ---: |\n| 3 |  |", 0, 1},
+        {"delete last row", T1, MD_TABLE_DEL_ROW, 2, 0, "| a | b |\n| :---: | ---: |\n| 1 | `x\\|y` |", 1, 0},
+        {"delete middle row", T1, MD_TABLE_DEL_ROW, 1, 1, "| a | b |\n| :---: | ---: |\n| 3 |  |", 1, 1},
+        {"delete last col", T1, MD_TABLE_DEL_COL, 1, 1, "| a |\n| :---: |\n| 1 |\n| 3 |", 1, 0},
+        {"delete first col", T1, MD_TABLE_DEL_COL, 2, 0, "| b |\n| ---: |\n| `x\\|y` |\n|  |", 2, 0},
+        {"delete table", T1, MD_TABLE_DEL_TABLE, 1, 1, "", 0, 0},
+        {"align left", T1, MD_TABLE_ALIGN_LEFT, 0, 0,
+         "| a | b |\n| :--- | ---: |\n| 1 | `x\\|y` |\n| 3 |  |", 0, 0},
+        {"align none", T1, MD_TABLE_ALIGN_NONE, 1, 1, "| a | b |\n| :---: | --- |\n| 1 | `x\\|y` |\n| 3 |  |", 1, 1},
+        {"align center", T1, MD_TABLE_ALIGN_CENTER, 1, 1,
+         "| a | b |\n| :---: | :---: |\n| 1 | `x\\|y` |\n| 3 |  |", 1, 1},
+        {"align right", T1, MD_TABLE_ALIGN_RIGHT, 2, 0,
+         "| a | b |\n| ---: | ---: |\n| 1 | `x\\|y` |\n| 3 |  |", 2, 0},
+        {"only row deleted", "| a |\n|---|", MD_TABLE_DEL_ROW, 0, 0, "", 0, 0},
+        {"only col deleted", "| a |\n|---|\n| 1 |", MD_TABLE_DEL_COL, 1, 0, "", 0, 0},
+        {"crlf, extra cells, stops at blank", "| h1 | h2 |\r\n|---|---|\r\n| x | y | extra |\r\n\r\nafter",
+         MD_TABLE_ROW_BELOW, 0, 1, "| h1 | h2 |\n| --- | --- |\n|  |  |\n| x | y | extra |", 1, 1},
+        {"escaped trailing pipe", "| a |\n| - |\n| b \\| |", MD_TABLE_ALIGN_CENTER, 0, 0,
+         "| a |\n| :---: |\n| b \\| |", 0, 0},
+        {"row out of range", T1, MD_TABLE_ROW_ABOVE, 3, 0, NULL, 0, 0},
+        {"col out of range", T1, MD_TABLE_COL_LEFT, 0, 2, NULL, 0, 0},
+        {"negative row", T1, MD_TABLE_DEL_ROW, -1, 0, NULL, 0, 0},
+        {"not a table", "just text\nmore", MD_TABLE_ROW_ABOVE, 0, 0, NULL, 0, 0},
+        {"header and delimiter differ", "a | b | c\n--|--\n1|2", MD_TABLE_ROW_BELOW, 0, 0, NULL, 0, 0},
+        {"bad delimiter", "a | b\n--|x-\n1|2", MD_TABLE_ROW_BELOW, 0, 0, NULL, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof tc / sizeof tc[0]; i++) {
+        int r = -7, c = -7;
+        char *got = md_table_edit(tc[i].in, strlen(tc[i].in), tc[i].op, tc[i].row, tc[i].col, &r, &c);
+        int ok = same_str(got, tc[i].want) && (!tc[i].want || (r == tc[i].want_row && c == tc[i].want_col));
+        if (!ok)
+            printf("FAIL: table %s\n  want (%d,%d): %s\n  got  (%d,%d): %s\n", tc[i].name, tc[i].want_row,
+                   tc[i].want_col, tc[i].want ? tc[i].want : "(NULL)", r, c, got ? got : "(NULL)");
+        count(ok);
+        free(got);
+    }
+
+    /* new tables */
+    {
+        char *a = md_table_new(2, 2), *b = md_table_new(1, 3), *z = md_table_new(0, 0);
+        int ok = same_str(a, "| Column 1 | Column 2 |\n| --- | --- |\n|  |  |") &&
+                 same_str(b, "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |") &&
+                 same_str(z, "| Column 1 |\n| --- |");
+        if (!ok) printf("FAIL: md_table_new\n%s\n%s\n%s\n", a, b, z);
+        count(ok);
+        /* a new table is a table and its cells can be found */
+        size_t s = 0, e = 0;
+        ok = md_table_cell_span(a, strlen(a), 1, 1, &s, &e) && s == e && a[s - 2] == '|' && a[s - 1] == ' ';
+        md_node *doc = md_parse(a, strlen(a));
+        ok &= doc->first && doc->first->type == MD_TABLE && doc->first->columns == 2;
+        md_free(doc);
+        if (!ok) printf("FAIL: md_table_new is a table\n");
+        count(ok);
+        free(a);
+        free(b);
+        free(z);
+    }
+
+    /* caret positions */
+    {
+        const char *t = "| a | b |\n| --- | --- |\n| 1 |  |";
+        static const struct {
+            size_t off;
+            int row, col;
+        } at[] = {{0, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 1}, {6, 0, 1}, {8, 0, 1}, {9, 0, 1},  {12, 0, 0},
+                  {16, 0, 1}, {24, 1, 0}, {26, 1, 0}, {28, 1, 1}, {30, 1, 1}, {31, 1, 1}, {500, 1, 1}};
+        int ok = 1;
+        for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
+            int r = -1, c = -1;
+            if (!md_table_cell_at(t, strlen(t), at[i].off, &r, &c) || r != at[i].row || c != at[i].col) {
+                printf("FAIL: cell_at offset %u: got (%d,%d) want (%d,%d)\n", (unsigned)at[i].off, r, c, at[i].row,
+                       at[i].col);
+                ok = 0;
+            }
+        }
+        /* escaped pipes and no outer pipes */
+        const char *u = "x \\| y | z\n--|--\nw";
+        int r = -1, c = -1;
+        ok &= md_table_cell_at(u, strlen(u), 3, &r, &c) && r == 0 && c == 0;
+        ok &= md_table_cell_at(u, strlen(u), 8, &r, &c) && r == 0 && c == 1;
+        ok &= md_table_cell_at(u, strlen(u), 17, &r, &c) && r == 1 && c == 0;
+        ok &= !md_table_cell_at("no table", 8, 0, &r, &c);
+        if (!ok) printf("FAIL: cell_at escaped\n");
+        count(ok);
+
+        size_t s = 0, e = 0;
+        ok = md_table_cell_span(t, strlen(t), 0, 0, &s, &e) && s == 2 && e == 3;
+        ok &= md_table_cell_span(t, strlen(t), 0, 1, &s, &e) && s == 6 && e == 7;
+        ok &= md_table_cell_span(t, strlen(t), 1, 0, &s, &e) && s == 26 && e == 27;
+        ok &= md_table_cell_span(t, strlen(t), 1, 1, &s, &e) && s == 30 && e == 30;
+        ok &= !md_table_cell_span(t, strlen(t), 1, 2, &s, &e);
+        ok &= !md_table_cell_span(t, strlen(t), 2, 0, &s, &e);
+        ok &= !md_table_cell_span(t, strlen(t), -1, 0, &s, &e);
+        ok &= md_table_cell_span(u, strlen(u), 0, 0, &s, &e) && s == 0 && e == 6; /* "x \| y" */
+        ok &= md_table_cell_span(u, strlen(u), 1, 0, &s, &e) && s == 17 && e == 18;
+        ok &= !md_table_cell_span(u, strlen(u), 1, 1, &s, &e); /* ragged row */
+        const char *v = "|a||\n|-|-|\n";
+        ok &= md_table_cell_span(v, strlen(v), 0, 1, &s, &e) && s == 3 && e == 3; /* no blank to skip */
+        if (!ok) printf("FAIL: cell_span\n");
+        count(ok);
+
+        /* every cell of an edited table maps back to itself */
+        char *w = md_table_edit(T1, strlen(T1), MD_TABLE_COL_RIGHT, 0, 0, NULL, NULL);
+        ok = w != NULL;
+        for (int rr = 0; ok && rr < 3; rr++)
+            for (int cc = 0; ok && cc < 3; cc++) {
+                int r2 = -1, c2 = -1;
+                ok = md_table_cell_span(w, strlen(w), rr, cc, &s, &e) && md_table_cell_at(w, strlen(w), s, &r2, &c2) &&
+                     r2 == rr && c2 == cc;
+            }
+        if (!ok) printf("FAIL: cell_span/cell_at agree\n%s\n", w ? w : "");
+        count(ok);
+        free(w);
+    }
+}
+
+typedef struct move_case {
+    const char *name, *in;
+    int line, dir;
+    const char *want; /* NULL: refused */
+    int want_line;
+} move_case;
+
+#define DOC1 "# A\n\npara\n\n```\ncode\n```"
+#define LIST1 "- a\n- b\n  - c\n  - d\n- e"
+#define TAB1 "# H\n\n| a |\n|---|\n| 1 |\n\npara"
+
+static void run_move_tests(void)
+{
+    static const move_case mc[] = {
+        {"paragraph up", DOC1, 2, -1, "para\n\n# A\n\n```\ncode\n```", 0},
+        {"heading down", DOC1, 0, 1, "para\n\n# A\n\n```\ncode\n```", 2},
+        {"code block up from inside", DOC1, 5, -1, "# A\n\n```\ncode\n```\n\npara", 2},
+        {"first block up", DOC1, 0, -1, NULL, 0},
+        {"last block down", DOC1, 6, 1, NULL, 0},
+        {"blank line", DOC1, 1, 1, NULL, 0},
+        {"line past the end", DOC1, 40, 1, NULL, 0},
+        {"item with children down", LIST1, 1, 1, "- a\n- e\n- b\n  - c\n  - d", 2},
+        {"last item up past children", LIST1, 4, -1, "- a\n- e\n- b\n  - c\n  - d", 1},
+        {"nested item down", LIST1, 2, 1, "- a\n- b\n  - d\n  - c\n- e", 3},
+        {"nested item up", LIST1, 3, -1, "- a\n- b\n  - d\n  - c\n- e", 2},
+        {"last nested item down", LIST1, 3, 1, NULL, 0},
+        {"first nested item up", LIST1, 2, -1, NULL, 0},
+        {"first item up", LIST1, 0, -1, NULL, 0},
+        {"last item down", LIST1, 4, 1, NULL, 0},
+        {"ordered keeps numbers", "1. a\n2. b\n3. c", 2, -1, "1. a\n2. c\n3. b", 1},
+        {"ordered from 5", "5) a\n6) b", 0, 1, "5) b\n6) a", 1},
+        {"loose list keeps spacing", "- a\n\n- b\n\n- c", 4, -1, "- a\n\n- c\n\n- b", 2},
+        {"tight item past loose gap", "- a\n- b\n\n- c\n", 3, -1, "- a\n- c\n\n- b\n", 1},
+        {"item with two paragraphs", "1. one\n\n   more\n2. two", 2, 1, "1. two\n2. one\n\n   more", 1},
+        {"list in quote", "> - a\n> - b", 1, -1, "> - b\n> - a", 0},
+        {"paragraph past a list gets a blank", "para\n- a\n- b", 0, 1, "- a\n- b\n\npara", 3},
+        {"no blank needed", "text\n# H", 1, -1, "# H\ntext", 0},
+        {"table up", TAB1, 3, -1, "| a |\n|---|\n| 1 |\n\n# H\n\npara", 0},
+        {"table down", TAB1, 4, 1, "# H\n\npara\n\n| a |\n|---|\n| 1 |", 4},
+        {"setext heading", "Title\n=====\n\ntext", 1, 1, "text\n\nTitle\n=====", 2},
+        {"crlf", "a\r\n\r\nb\r\n", 0, 1, "b\n\na\n", 2},
+        {"item sharing a line moves the outer item", "- - a\n  - b\n- c", 0, 1, "- c\n- - a\n  - b", 1},
+        {"inner item after a shared line", "- - a\n  - b\n- c", 1, 1, NULL, 0},
+        {"quote down", "> q\n> r\n\nafter", 1, 1, "after\n\n> q\n> r", 2},
+    };
+    for (size_t i = 0; i < sizeof mc / sizeof mc[0]; i++) {
+        int nl = -7;
+        char *got = md_move_block(mc[i].in, strlen(mc[i].in), mc[i].line, mc[i].dir, &nl);
+        int ok = same_str(got, mc[i].want) && (!mc[i].want || nl == mc[i].want_line);
+        if (!ok)
+            printf("FAIL: move %s\n  want (%d): %s\n  got  (%d): %s\n", mc[i].name, mc[i].want_line,
+                   mc[i].want ? mc[i].want : "(NULL)", nl, got ? got : "(NULL)");
+        count(ok);
+        free(got);
+    }
+
+    /* Every move of a richer document can be undone by the opposite move. */
+    static const char *doc =
+        "# Title\n\nIntro text\nsecond line\n\n- one\n- two\n  - two.a\n  - two.b\n\n    deep para\n- three\n\n"
+        "1. first\n2. second\n\n> quote\n> - in quote\n> - more\n\n```c\nint x;\n\nint y;\n```\n\n| a | b |\n"
+        "|---|---|\n| 1 | 2 |\n\n---\n\nEnd\n";
+    int lines = md_line_count(doc, strlen(doc)), ok = 1, moved = 0;
+    for (int l = 0; l < lines; l++)
+        for (int d = -1; d <= 1; d += 2) {
+            int nl = -1, back_line = -1;
+            char *m = md_move_block(doc, strlen(doc), l, d, &nl);
+            if (!m) continue;
+            moved++;
+            if (md_line_count(m, strlen(m)) != lines) { /* a blank line was added */
+                free(m);
+                continue;
+            }
+            char *back = md_move_block(m, strlen(m), nl, -d, &back_line);
+            if (!same_str(back, doc)) {
+                printf("FAIL: move undo line %d dir %d\n--- moved ---\n%s\n--- back ---\n%s\n", l, d, m,
+                       back ? back : "(NULL)");
+                ok = 0;
+            }
+            free(back);
+            free(m);
+        }
+    if (moved < 20) {
+        printf("FAIL: only %d moves\n", moved);
+        ok = 0;
+    }
+    count(ok);
+}
+
+/* ---- HTML to Markdown: html2md.h -------------------------------------------- */
+
+static void run_html2md_tests(void)
+{
+    static const char *hc[][3] = {
+        {"basic", "<p>Hello <b>world</b> &amp; <i>you</i></p><p>Second<br>line</p>",
+         "Hello **world** & *you*\n\nSecond\\\nline"},
+        {"whitespace", "plain text\n with   spaces\t<span> </span> <span>end</span>", "plain text with spaces end"},
+        {"empty", "", ""},
+        {"only blanks", "<p>   </p><br><br><div>&nbsp;</div>", ""},
+        {"two breaks split a paragraph", "<div>a<br><br>b</div>", "a\n\nb"},
+        {"scripts and styles dropped", "<style>p{}</style><p>x <code>  </code> y</p><script>evil()</script>",
+         "x y"},
+        {"chrome fragment",
+         "<html><head><meta charset=utf-8><title>T</title></head><body><!--StartFragment--><span style=\"color: "
+         "rgb(31, 35, 40); font-family: -apple-system, sans-serif; font-style: normal; font-weight: 400; display: "
+         "inline !important;\">Copied <strong>text</strong></span><br class=\"Apple-interchange-newline\">"
+         "<!--EndFragment--></body></html>",
+         "Copied **text**"},
+        {"firefox fragment",
+         "<html><body>\r\n<!--StartFragment--><h1>Title</h1>\r\n<p>Para with <em>em</em>.</p><!--EndFragment-->\r\n"
+         "</body>\r\n</html>",
+         "# Title\n\nPara with *em*."},
+        {"google docs",
+         "<meta charset=\"utf-8\"><b style=\"font-weight:normal;\" id=\"docs-internal-guid-1a2b\"><p dir=\"ltr\" "
+         "style=\"line-height:1.38;\"><span style=\"font-size:11pt;font-weight:700;\">Bold</span><span "
+         "style=\"font-weight:400;\"> normal </span><span style=\"font-style:italic;\">it</span><span "
+         "style=\"text-decoration:line-through;\">x</span></p><br><ul><li dir=\"ltr\" aria-level=\"1\"><p "
+         "role=\"presentation\"><span>one</span></p></li><ul><li aria-level=\"2\"><p><span>sub</span></p></li></ul>"
+         "<li><p><span>two</span></p></li></ul><h2><span style=\"font-weight:400\">Head</span></h2></b>",
+         "**Bold** normal *it*~~x~~\n\n- one\n  - sub\n- two\n\n## Head"},
+        {"word bullets",
+         "<!--[if gte mso 9]><xml><w:WordDocument></w:WordDocument></xml><![endif]-->"
+         "<p class=MsoListParagraphCxSpFirst style='text-indent:-18.0pt;mso-list:l0 level1 lfo1'><![if "
+         "!supportLists]><span style='font-family:Symbol'><span style='mso-list:Ignore'>\xC2\xB7<span "
+         "style='font:7.0pt \"Times New Roman\"'>&nbsp;&nbsp;&nbsp; </span></span></span><![endif]>First<o:p></o:p></p>\n"
+         "<p class=MsoListParagraphCxSpMiddle style='mso-list:l0 level2 lfo1'><!--[if !supportLists]--><span "
+         "style='mso-list:Ignore'>o<span>&nbsp; </span></span><!--[endif]-->Sub<o:p></o:p></p>\n"
+         "<p class=MsoListParagraphCxSpLast style='mso-list:l0 level1 lfo1'><span "
+         "style='mso-list:Ignore'>\xC2\xB7&nbsp;</span>Second</p>\n"
+         "<p class=MsoNormal><b style='mso-bidi-font-weight:normal'>Bold<o:p></o:p></b> <span "
+         "style='font-weight:bold'>too</span></p><p class=MsoNormal><o:p>&nbsp;</o:p></p>",
+         "- First\n  - Sub\n- Second\n\n**Bold** **too**"},
+        {"word numbers",
+         "<p class=MsoNormal><span lang=TR>Smart <st1:place>Paris</st1:place></span></p>"
+         "<p class=MsoListParagraphCxSpFirst style='mso-list:l1 level1 lfo2'><![if !supportLists]><span "
+         "style='mso-list:Ignore'>1.<span style='font:7.0pt'>&nbsp;&nbsp; </span></span><![endif]>One</p>"
+         "<p class=MsoListParagraphCxSpLast style='mso-list:l1 level1 lfo2'><![if !supportLists]><span "
+         "style='mso-list:Ignore'>2.<span>&nbsp;</span></span><![endif]>Two</p>",
+         "Smart Paris\n\n1. One\n2. Two"},
+        {"table",
+         "<table><thead><tr><th align=\"left\">A</th><th style=\"text-align:center\">B|x</th></tr></thead><tbody>"
+         "<tr><td><p>1</p><p>2</p></td><td><code>c|d</code></td></tr><tr><td>x</td></tr></tbody></table>",
+         "| A | B\\|x |\n| :--- | :---: |\n| 1 2 | `c\\|d` |\n| x |  |"},
+        {"wikipedia",
+         "<table class=\"wikitable\"><caption>Planets</caption><tbody><tr><th>Name</th><th>Moons</th></tr><tr>"
+         "<th>Earth</th><td>1<sup class=\"reference\"><a href=\"#cite_note-1\">[1]</a></sup></td></tr><tr><th>Mars"
+         "</th><td colspan=\"2\">2</td></tr></tbody></table><h2><span class=\"mw-headline\">See also</span><span "
+         "class=\"mw-editsection\"><span>[</span><a href=\"/w/index.php?action=edit\">edit</a><span>]</span></span>"
+         "</h2>",
+         "Planets\n\n| Name | Moons |  |\n| --- | --- | --- |\n| Earth | 1[\\[1\\]](#cite_note-1) |  |\n"
+         "| Mars | 2 |  |\n\n## See also"},
+        {"layout table", "<table><tr><td>only cell <b>bold</b></td></tr></table>", "only cell **bold**"},
+        {"github code",
+         "<div class=\"highlight highlight-source-python notranslate\"><pre><span class=\"pl-k\">def</span> f():\n"
+         "    <span>return</span> 1 &lt; 2\n</pre><clipboard-copy><svg><path d=\"M0\"></path></svg>"
+         "</clipboard-copy></div>",
+         "```python\ndef f():\n    return 1 < 2\n```"},
+        {"pre with fences", "<pre>```\nfence inside\n```</pre>", "````\n```\nfence inside\n```\n````"},
+        {"github heading and tasks",
+         "<div class=\"markdown-heading\"><h2 class=\"heading-element\">Tasks</h2><a class=\"anchor\" "
+         "href=\"#tasks\"><svg class=\"octicon\"><path d=\"m\"></path></svg></a></div>"
+         "<ul class=\"contains-task-list\"><li class=\"task-list-item\"><input type=\"checkbox\" disabled "
+         "checked> done</li><li><input type=checkbox>todo</li></ul>",
+         "## Tasks\n\n- [x] done\n- [ ] todo"},
+        {"nested lists and code in an item",
+         "<ul><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li><p>para</p><pre><code class=\"language-c\">int "
+         "x;\nint y;</code></pre></li></ul>",
+         "- a\n  - b\n    - c\n\n- para\n\n  ```c\n  int x;\n  int y;\n  ```"},
+        {"ordered lists",
+         "<ol start=3><li>a</li><li>b<ol><li>c</li></ol></li></ol><ol><li>new</li></ol><ul><li>x</li></ul>"
+         "<ul><li>y</li></ul>",
+         "3. a\n4. b\n   1. c\n\n1) new\n\n- x\n\n* y"},
+        {"quote, rule, heading", "<blockquote><p>q1</p><p>q2</p></blockquote><hr><h3>Title <b>bold</b></h3>",
+         "> q1\n>\n> q2\n\n---\n\n### Title bold"},
+        {"escapes", "<p># not heading, 1. not list, *stars* [x] `tick`</p><p>- dash</p><p>2. two</p>",
+         "\\# not heading, 1. not list, \\*stars\\* \\[x\\] \\`tick\\`\n\n\\- dash\n\n2\\. two"},
+        {"more escapes", "<p>+ plus</p><p>=== eq</p><p>***</p><p>a < b &lt;tag&gt; _x_ ~~no~~</p>",
+         "\\+ plus\n\n\\=== eq\n\n\\*\\*\\*\n\na < b \\<tag> \\_x\\_ \\~\\~no\\~\\~"},
+        {"links and pictures",
+         "<p><a href=\"https://x.y\"><img src=\"b.svg\" alt=\"badge\"></a> and <a href=\"rel/page.html\">rel</a> "
+         "<img src=\"data:image/png;base64,AAA\" alt=\"inline\"> <img src=\"a b.png\" alt=\"[x]\" title='T'></p>",
+         "[![badge](b.svg)](https://x.y) and [rel](rel/page.html) inline ![\\[x\\]](<a b.png> \"T\")"},
+        {"link targets",
+         "<a href=\"https://example.com/a b\">sp</a> <a href=\"https://e.com/x_(y)\">par</a> <a "
+         "href=\"https://e.com\">https://e.com</a> <a name=\"top\">anchor</a>",
+         "[sp](<https://example.com/a b>) [par](https://e.com/x_(y)) <https://e.com> anchor"},
+        {"styles", "<p><span style=\"font-family:'Courier New'\">mono</span> and <s>gone</s> <u>under</u> "
+                   "<span style=\"display:none\">hidden</span><kbd>Ctrl</kbd></p>",
+         "`mono` and ~~gone~~ under `Ctrl`"},
+        {"heading is not bold", "<h1 style=\"font-weight:700\"><b>Big</b></h1>", "# Big"},
+        {"unclosed tags", "<div>unclosed <b>bold <i>both</div><p>after", "unclosed **bold *both***\n\nafter"},
+        {"implied ends", "<ul><li>one<li>two</ul><p>a<p>b<table><tr><td>1<td>2<tr><td>3</table>",
+         "- one\n- two\n\na\n\nb\n\n| 1 | 2 |\n| --- | --- |\n| 3 |  |"},
+        {"bad markup", "<p a=\"x>y\">ok</p><<>> <!-- never closed", "ok\n\n<<>>"},
+    };
+    for (size_t i = 0; i < sizeof hc / sizeof hc[0]; i++) {
+        char *got = md_from_html(hc[i][1], strlen(hc[i][1]));
+        int ok = same_str(got, hc[i][2]);
+        if (!ok)
+            printf("FAIL: html2md %s\n--- want ---\n%s\n--- got ---\n%s\n---\n", hc[i][0], hc[i][2],
+                   got ? got : "(NULL)");
+        count(ok);
+        free(got);
+    }
+
+    /* The Markdown parses back into the blocks the HTML had. */
+    {
+        static const char *html =
+            "<h1>Proj</h1><p>Intro <a href=\"x\">link</a></p><ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>"
+            "<pre><code>x</code></pre><blockquote><p>q</p><ul><li>in</li></ul></blockquote><table><tr><th>a</th>"
+            "<th>b</th></tr><tr><td>1</td><td>2</td></tr></table><hr><ol><li>one</li></ol><p># literal</p>"
+            "<p>- also literal</p><p>Line<br>break</p>";
+        static const md_type want[] = {MD_HEADING, MD_PARAGRAPH, MD_LIST, MD_CODE_BLOCK, MD_BLOCKQUOTE, MD_TABLE,
+                                       MD_THEMATIC_BREAK, MD_LIST, MD_PARAGRAPH, MD_PARAGRAPH, MD_PARAGRAPH};
+        char *md = md_from_html(html, strlen(html));
+        md_node *doc = md_parse(md, strlen(md));
+        int ok = 1, k = 0;
+        for (const md_node *c = doc->first; c; c = c->next, k++)
+            if (k >= (int)(sizeof want / sizeof want[0]) || c->type != want[k]) ok = 0;
+        ok &= k == (int)(sizeof want / sizeof want[0]);
+        const md_node *list = doc->first ? doc->first->next ? doc->first->next->next : NULL : NULL;
+        ok &= list && list->type == MD_LIST && list->tight && list->last && list->last->last &&
+              list->last->last->type == MD_LIST; /* "c" nested in "b" */
+        const md_node *last = doc->last;
+        ok &= last && last->first && last->first->next && last->first->next->type == MD_LINEBREAK;
+        const md_node *quote = doc->first ? doc->first->next->next->next->next : NULL;
+        ok &= quote && quote->type == MD_BLOCKQUOTE && quote->last && quote->last->type == MD_LIST;
+        if (!ok) printf("FAIL: html2md round trip\n%s\n", md);
+        count(ok);
+        md_free(doc);
+        free(md);
+    }
+
+    /* Hostile input never crashes and always gives a string. */
+    {
+        mdbuf deep;
+        mdbuf_init(&deep);
+        for (int i = 0; i < 3000; i++) mdbuf_puts(&deep, i % 3 == 0 ? "<div>" : i % 3 == 1 ? "<ul><li>" : "<b>");
+        mdbuf_puts(&deep, "x");
+        static const char *junk[] = {"<", "<a", "</", "<!--", "<![if x]>", "<p", "&", "&#x110000;", "<td>a",
+                                     "<li>a<li>b", "</p></li></ul>", "<pre>", "<table><tr></tr></table>",
+                                     "<a href>x</a>", "<img>", "<script>never closed", "<p style=\";;:;\">s"};
+        int ok = 1;
+        char *m = md_from_html(deep.data, deep.len);
+        ok &= m && strstr(m, "x") != NULL;
+        free(m);
+        for (size_t i = 0; i < sizeof junk / sizeof junk[0]; i++) {
+            m = md_from_html(junk[i], strlen(junk[i]));
+            ok &= m != NULL;
+            free(m);
+        }
+        m = md_from_html(NULL, 0);
+        ok &= m && !*m;
+        free(m);
+        if (!ok) printf("FAIL: html2md hostile input\n");
+        count(ok);
+        mdbuf_free(&deep);
+    }
+
+    /* CF_HTML clipboard fragments */
+    {
+        static const char *cf1 = "Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000199\r\n"
+                                 "StartFragment:0000000141\r\nEndFragment:0000000163\r\n<html><body>\r\n"
+                                 "<!--StartFragment--><b>hi</b><!--EndFragment-->\r\n</body>\r\n</html>";
+        static const char *cf2 = "Version:0.9\r\nStartFragment:0000000063\r\nEndFragment:0000000073\r\n<p>abc</p>";
+        static const char *cf3 = "Version:0.9\r\n<html><BODY class=x><i>b</i></body></html>";
+        static const char *cf4 = "Version:0.9\r\nStartHTML:-1\r\n<p>rest</p>";
+        size_t n = 0;
+        const char *f;
+        int ok = 1;
+        f = md_cf_html_fragment(cf1, strlen(cf1), &n);
+        ok &= n == 9 && memcmp(f, "<b>hi</b>", 9) == 0;
+        f = md_cf_html_fragment(cf2, strlen(cf2), &n);
+        ok &= n == 10 && memcmp(f, "<p>abc</p>", 10) == 0;
+        f = md_cf_html_fragment(cf3, strlen(cf3), &n);
+        ok &= n == 8 && memcmp(f, "<i>b</i>", 8) == 0;
+        f = md_cf_html_fragment(cf4, strlen(cf4), &n);
+        ok &= n == 11 && memcmp(f, "<p>rest</p>", 11) == 0;
+        f = md_cf_html_fragment("plain", 5, &n);
+        ok &= f != NULL && n == 5;
+        if (!ok) printf("FAIL: md_cf_html_fragment\n");
+        count(ok);
+    }
+}
+
 int main(void)
 {
     size_t total = sizeof cases / sizeof cases[0] + 4, passed = 0;
@@ -390,6 +837,11 @@ int main(void)
     passed += (size_t)run_writer_tests();
     passed += (size_t)run_marker_test();
     passed += (size_t)run_raw_test();
+    run_table_tests();
+    run_move_tests();
+    run_html2md_tests();
+    passed += g_passed;
+    total += g_total;
     printf("%zu/%zu tests passed\n", passed, total);
     return passed == total ? 0 : 1;
 }

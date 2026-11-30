@@ -25,6 +25,8 @@
 #define IDM_NEXT_TAB        1010
 #define IDM_PREV_TAB        1011
 #define IDM_REOPEN_TAB      1012
+#define IDM_PRINT           1013
+#define IDM_AUTOSAVE        1014
 #define IDM_RECENT_FIRST    1100
 #define IDM_RECENT_LAST     1109
 
@@ -39,6 +41,7 @@
 #define IDM_FINDNEXT        1207
 #define IDM_REPLACE         1208
 #define IDM_COPY_HTML       1209
+#define IDM_PASTE_PLAIN     1210
 
 /* Format */
 #define IDM_BOLD            1300
@@ -57,6 +60,10 @@
 #define IDM_TABLE           1313
 #define IDM_HR              1314
 #define IDM_IMAGE           1315
+#define IDM_MOVE_UP         1316
+#define IDM_MOVE_DOWN       1317
+#define IDM_TBL_FIRST       1320 /* + md_table_op: table operations 1320 .. 1330 */
+#define IDM_TBL_LAST        1330
 
 /* View */
 #define IDM_VIEW_SPLIT      1400
@@ -80,6 +87,13 @@
 #define IDM_TREE_REFRESH    1418
 #define IDM_TREE_REVEAL     1419
 #define IDM_TOGGLE_FMTBAR   1420
+#define IDM_SPELLCHECK      1421
+#define IDM_OUTLINE         1422 /* the sidebar in Outline mode */
+#define IDM_SIDE_FILES      1423
+#define IDM_SIDE_OUTLINE    1424
+#define IDM_SPELL_LANG_AUTO 1430
+#define IDM_SPELL_LANG_FIRST 1431 /* languages with a dictionary: 1431 .. 1479 */
+#define IDM_SPELL_LANG_LAST 1479
 
 /* Help */
 #define IDM_SAMPLE          1500
@@ -89,5 +103,11 @@
 #define IDM_WEBSITE         1504
 #define IDM_ABOUT           1505
 #define IDM_CHECK_UPDATES   1506
+
+/* Context menu: spelling suggestions for the word under the pointer */
+#define IDM_SPELL_FIRST     1600 /* up to five suggestions: 1600 .. 1604 */
+#define IDM_SPELL_LAST      1604
+#define IDM_SPELL_ADD       1610
+#define IDM_SPELL_IGNORE    1611
 
 #endif

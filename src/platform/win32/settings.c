@@ -40,6 +40,7 @@ void settings_load(app_settings *s)
     s->split_permille = 500;
     s->tree_width = 240;
     s->fmt_bar = 1;
+    s->spell_check = 1;
 
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) {
@@ -65,6 +66,16 @@ void settings_load(app_settings *s)
     s->no_install_prompt = get_dword(k, L"NoInstallPrompt", 0) != 0;
     s->tree_open = get_dword(k, L"TreeOpen", 0) != 0;
     s->fmt_bar = get_dword(k, L"FormatBar", s->fmt_bar) != 0;
+    s->spell_check = get_dword(k, L"SpellCheck", s->spell_check) != 0;
+    s->auto_save = get_dword(k, L"AutoSave", 0) != 0;
+    s->side_mode = clamp(get_dword(k, L"SidebarMode", 0), 0, 1);
+    {
+        DWORD size = sizeof s->spell_lang - sizeof(WCHAR), type = 0;
+        if (RegQueryValueExW(k, L"SpellLanguage", NULL, &type, (BYTE *)s->spell_lang, &size) != ERROR_SUCCESS ||
+            type != REG_SZ)
+            size = 0;
+        s->spell_lang[size / sizeof(WCHAR)] = 0;
+    }
     s->tree_width = clamp(get_dword(k, L"TreeWidth", s->tree_width), 120, 2000);
     {
         DWORD size = sizeof s->tree_root - sizeof(WCHAR), type = 0;
@@ -117,6 +128,14 @@ void settings_save(const app_settings *s)
     set_dword(k, L"NoInstallPrompt", s->no_install_prompt);
     set_dword(k, L"TreeOpen", s->tree_open);
     set_dword(k, L"FormatBar", s->fmt_bar);
+    set_dword(k, L"SpellCheck", s->spell_check);
+    set_dword(k, L"AutoSave", s->auto_save);
+    set_dword(k, L"SidebarMode", s->side_mode);
+    if (s->spell_lang[0])
+        RegSetValueExW(k, L"SpellLanguage", 0, REG_SZ, (const BYTE *)s->spell_lang,
+                       (DWORD)((wcslen(s->spell_lang) + 1) * sizeof(WCHAR)));
+    else
+        RegDeleteValueW(k, L"SpellLanguage");
     set_dword(k, L"TreeWidth", s->tree_width);
     if (s->tree_root[0])
         RegSetValueExW(k, L"TreeRoot", 0, REG_SZ, (const BYTE *)s->tree_root,

@@ -36,6 +36,8 @@ Domdly is split into a portable **core** and one **front end** per operating sys
 | `render_rtf.c/.h` | RTF for rich text controls, with color themes and image hooks. |
 | `md_html.c/.h` | Turns HTML inside a document into ordinary nodes (`md_expand_html()`), dropping scripts, styles, frames and forms, so viewers show it without a browser engine. |
 | `md_write.c/.h` | Markdown writer: turns styled runs (bold, italic, code, links, line breaks) back into Markdown, escaping plain text so it stays plain. |
+| `md_edit.c/.h` | Source editing shared by the front ends: new tables, row/column insertion and deletion, column alignment, finding the cell under the caret (`md_table_*`), and moving a block or list item past its neighbour (`md_move_block()`, Alt+Up/Down). |
+| `html2md.c/.h` | HTML to Markdown for pasting from web pages, Word and Google Docs (`md_from_html()`), plus the fragment of the Windows `HTML Format` clipboard data (`md_cf_html_fragment()`). Inline text goes through `md_write_inline()`, so escaping matches the Read view. |
 
 ### Parsing
 

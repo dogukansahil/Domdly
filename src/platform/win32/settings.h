@@ -33,6 +33,10 @@ typedef struct app_settings {
     WCHAR recent[RECENT_MAX][DOMDLY_PATH_MAX];
     int tree_open;       /* the files sidebar is shown */
     int fmt_bar;         /* the formatting toolbar is shown */
+    int spell_check;     /* red underlines under misspelled words (Windows spell checker) */
+    int auto_save;       /* documents with a file are saved by themselves */
+    int side_mode;       /* the sidebar shows the files (0) or the outline (1) */
+    WCHAR spell_lang[86];/* spell check language ("en-US"); empty = automatic */
     int tree_width;      /* its width at 96 DPI */
     WCHAR tree_root[DOMDLY_PATH_MAX]; /* pinned folder; empty = follow the open file */
     int session_count;   /* files open in tabs when Domdly last closed */
