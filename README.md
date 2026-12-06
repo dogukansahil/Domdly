@@ -15,6 +15,8 @@
   <img alt="macOS: planned" src="https://img.shields.io/badge/macOS-planned-lightgrey">
   <img alt="Language: C" src="https://img.shields.io/badge/language-C11-555555">
   <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen">
+  <img alt="Size: 970 KB" src="https://img.shields.io/badge/size-970%20KB-informational">
+  <img alt="Memory: about 5 MB" src="https://img.shields.io/badge/memory-~5%20MB-informational">
 </p>
 
 <p align="center">
@@ -23,11 +25,13 @@
 
 ## Why Domdly
 
-- **One small program, two systems.** On Windows, `Domdly.exe` is a single native file; on Linux, Domdly is a small GTK 3 program installed from a Debian package. There is no runtime, framework or browser engine to install on either.
+- **One small program, two systems.** On Windows, `Domdly.exe` is a single 970 KB file that uses about 5 MB of memory with a document open; on Linux, Domdly is a small GTK 3 program installed from a 197 KB Debian package. There is no runtime, framework or browser engine to install on either.
 - **Written from scratch.** The Markdown parser, the HTML and RTF renderers, the icon and the installer are all original code in this repository. The only things Domdly uses are the operating system and the C standard library.
 - **Installs itself.** Run the program once and choose *Install Domdly*: it copies itself to `Program Files`, adds a Start menu entry and appears in *Installed apps*. Nothing else is needed.
 - **Private by design.** Domdly has no telemetry and does not download remote images. The only time it goes online is when you pick *Check for Updates on GitHub*, which sends one request to GitHub for the latest release number.
 - **Portable core.** The parser and renderers are portable C99 that builds warning-free with MSVC, GCC and Clang, and the test suite runs on Windows, Linux and macOS in CI, so native front ends for the other systems can share them.
+
+*Sizes are the release files; memory is the "Commit size" column of Task Manager's Details tab, measured on Windows 11 (x64) with version 1.3.0.*
 
 ## Features
 

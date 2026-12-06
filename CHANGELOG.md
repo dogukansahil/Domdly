@@ -14,6 +14,10 @@ Every change that reaches `main` is listed under *Unreleased* first. A release m
 
 ## [Unreleased]
 
+### Changed
+
+- README: the size of `Domdly.exe` and of the Debian package, and the memory Domdly uses on Windows with a document open, measured.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added
