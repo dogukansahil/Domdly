@@ -27,6 +27,10 @@ void  mdbuf_printf(mdbuf *b, const char *fmt, ...);
 /* Returns a NUL-terminated heap string and resets the buffer. */
 char *mdbuf_detach(mdbuf *b);
 
+/* Appends the standard base64 encoding (RFC 4648, with '=' padding) of
+ * len bytes. */
+void  md_base64(const unsigned char *data, size_t len, mdbuf *out);
+
 /* Allocation helpers that abort on out-of-memory. */
 void *md_xmalloc(size_t n);
 void *md_xcalloc(size_t count, size_t size);

@@ -103,6 +103,7 @@ BEGIN
             MENUITEM "Switch Light / Dark\tCtrl+Shift+L", IDM_THEME_TOGGLE
         END
         MENUITEM "&Word Wrap\tAlt+Z",                IDM_WORDWRAP
+        MENUITEM "Synta&x Coloring",                 IDM_SYNTAX_COLOR
         MENUITEM "S&pell Check",                     IDM_SPELLCHECK
         MENUITEM SEPARATOR
         MENUITEM "Zoom &In\tCtrl+Plus",              IDM_ZOOM_IN

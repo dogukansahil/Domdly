@@ -551,7 +551,7 @@ static void sig_walk(const md_node *n, int *counts)
 static int same_shape(const char *text, size_t len, const int *counts, const md_type *expect, int n)
 {
     md_node *doc = md_parse(text, len);
-    int got[MD_HTML_INLINE + 1];
+    int got[MD_TYPE_COUNT];
     memset(got, 0, sizeof got);
     sig_walk(doc, got);
     int ok = memcmp(got, counts, sizeof got) == 0;
@@ -650,7 +650,7 @@ char *md_move_block(const char *src, size_t len, int line, int dir, int *new_lin
 
     {
         /* expected shape of the result */
-        int counts[MD_HTML_INLINE + 1];
+        int counts[MD_TYPE_COUNT];
         memset(counts, 0, sizeof counts);
         sig_walk(doc, counts);
         int ntop = 0;

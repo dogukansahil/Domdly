@@ -91,6 +91,7 @@
 #define IDM_OUTLINE         1422 /* the sidebar in Outline mode */
 #define IDM_SIDE_FILES      1423
 #define IDM_SIDE_OUTLINE    1424
+#define IDM_SYNTAX_COLOR    1425
 #define IDM_SPELL_LANG_AUTO 1430
 #define IDM_SPELL_LANG_FIRST 1431 /* languages with a dictionary: 1431 .. 1479 */
 #define IDM_SPELL_LANG_LAST 1479

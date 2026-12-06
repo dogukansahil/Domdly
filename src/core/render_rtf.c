@@ -343,6 +343,18 @@ static void inline_node(rtf_ctx *C, const md_node *n)
             (n->len == 4 || n->text[3] == ' ' || n->text[3] == '/'))
             mdbuf_puts(o, "\\line ");
         break;
+    case MD_FOOTNOTE_REF: {
+        /* a link to the label (see md_footnote_link) keeps it for editing */
+        const char *label = n->info ? n->info : "";
+        mdbuf url;
+        mdbuf_init(&url);
+        md_footnote_link(label, strlen(label), &url);
+        mdbuf_puts(o, "{\\field{\\*\\fldinst{HYPERLINK \"");
+        rtf_url(o, url.data);
+        mdbuf_printf(o, "\"}}{\\fldrslt{\\super\\cf%d %d}}}", CF_LINK, n->start);
+        mdbuf_free(&url);
+        break;
+    }
     default:
         inlines(C, n);
         break;
@@ -663,9 +675,65 @@ static void block_html(rtf_ctx *C, const md_node *n)
     mdbuf_puts(C->o, "\\par\n");
 }
 
+static long brightness(unsigned long rgb)
+{
+    return (long)((rgb >> 16) & 255) * 299 + (long)((rgb >> 8) & 255) * 587 + (long)(rgb & 255) * 114;
+}
+
+/* Front matter as a small, muted two-column table of its properties (the
+ * box Obsidian calls "Properties"). One marker for the whole block. The key
+ * column is shaded on a light page only: RichEdit ignores the text color in
+ * a cell with a dark \clcbpat (it draws the inverse of the shading instead)
+ * and then draws the next cell of the row in black, so on a dark page the
+ * keys would be near white and the values unreadable. */
+static void block_front_matter(rtf_ctx *C, const md_node *n)
+{
+    if (C->opt->hide_front_matter) return;
+    size_t count = 0;
+    md_property *props = md_front_matter_properties(n, &count);
+    int fs = C->opt->font_half_points - 4;
+    if (fs < 12) fs = 12;
+    long avail = avail_width(C);
+    long key_w = 900;
+    for (size_t i = 0; i < count; i++) {
+        size_t chars = 0;
+        for (const char *p = props[i].key; *p; p++)
+            if (((unsigned char)*p & 0xC0) != 0x80) chars++;
+        long w = (long)chars * fs * 5L + 300;
+        if (w > key_w) key_w = w;
+    }
+    if (key_w > avail * 2 / 5) key_w = avail * 2 / 5;
+    const md_rtf_colors *k = &C->opt->colors;
+    int shade = brightness(k->page_bg) >= brightness(k->text);
+
+    mdbuf *o = C->o;
+    mdbuf_printf(o, "\\pard\\plain\\sb0\\sa0\\fs4\\par\n");
+    C->first_block = 0;
+    size_t rows = count ? count : 1;
+    for (size_t i = 0; i < rows; i++) {
+        const char *key = count ? props[i].key : "";
+        const char *value = count ? props[i].value : "";
+        mdbuf_printf(o, "\\trowd\\trgaph108\\trleft%d", C->li);
+        mdbuf_puts(o, BORDER("t", "10", "7") BORDER("l", "10", "7") BORDER("b", "10", "7") BORDER("r", "10", "7"));
+        if (shade) mdbuf_printf(o, "\\clcbpat%d", CF_HEAD_BG);
+        mdbuf_printf(o, "\\cellx%ld", C->li + key_w);
+        mdbuf_puts(o, BORDER("t", "10", "7") BORDER("l", "10", "7") BORDER("b", "10", "7") BORDER("r", "10", "7"));
+        mdbuf_printf(o, "\\cellx%ld\n", C->li + avail);
+        mdbuf_printf(o, "\\pard\\intbl\\plain\\sb30\\sa30\\f0\\fs%d\\cf%d ", fs, CF_MUTED);
+        if (i == 0) marker(C, n);
+        rtf_str(o, key);
+        mdbuf_printf(o, "\\cell\\pard\\intbl\\plain\\sb30\\sa30\\f0\\fs%d\\cf%d ", fs, CF_MUTED);
+        rtf_text(o, value, strlen(value), 1);
+        mdbuf_puts(o, "\\cell\\row\n");
+    }
+    md_properties_free(props, count);
+    spacer(C, 240);
+}
+
 static void block_any(rtf_ctx *C, const md_node *n)
 {
     switch (n->type) {
+    case MD_FRONT_MATTER: block_front_matter(C, n); break;
     case MD_PARAGRAPH: block_paragraph(C, n); break;
     case MD_HEADING: block_heading(C, n); break;
     case MD_CODE_BLOCK: block_code(C, n); break;
@@ -713,21 +781,97 @@ static void raw_region(rtf_ctx *C)
     mdbuf_puts(C->o, "}\\par\n");
 }
 
+/* One footnote definition, laid out like a numbered list item. */
+static void block_note(rtf_ctx *C, const md_node *def)
+{
+    int saved_li = C->li;
+    int hang = 200 + 130 * (def->start >= 100 ? 3 : def->start >= 10 ? 2 : 1);
+    int L = saved_li + 120 + hang;
+    char tabstop[32];
+    sprintf(tabstop, "\\tx%d", L);
+    const md_node *child = def->first;
+    para_open(C, 0, 80, L, -hang, text_color(C), tabstop);
+    marker(C, def);
+    mdbuf_printf(C->o, "%d.\\tab ", def->start);
+    /* the blocks inside belong to the definition's marker */
+    C->in_html++;
+    if (child && child->type == MD_PARAGRAPH) {
+        inlines(C, child);
+        child = child->next;
+    }
+    mdbuf_puts(C->o, "\\par\n");
+    C->li = L;
+    for (; child; child = child->next) block_any(C, child);
+    C->li = saved_li;
+    C->in_html--;
+}
+
+static int in_raw(const md_rtf_options *opt, const md_node *n)
+{
+    return opt->raw_line >= 0 && n->line >= opt->raw_line && n->line < opt->raw_end;
+}
+
+/* The referenced footnotes after the document; raw_here: the raw region
+ * goes here (it covers footnote definitions only). */
+static void footnotes(rtf_ctx *C, const md_node *doc, int raw_here)
+{
+    const md_rtf_options *opt = C->opt;
+    int any = raw_here;
+    for (const md_node *d = doc->note; d && !any; d = d->note)
+        if (!in_raw(opt, d)) any = 1;
+    if (!any) return;
+
+    /* a smaller font for everything in the notes */
+    md_rtf_options small = *opt;
+    small.font_half_points = opt->font_half_points - 4 < 12 ? 12 : opt->font_half_points - 4;
+    C->opt = &small;
+    spacer(C, 240);
+    box_open(C, BORDER("t", "10", "10") BORDER("l", "10", "10") BORDER("r", "10", "10") BORDER("b", "10", "7"));
+    mdbuf_puts(C->o, "\\pard\\intbl\\plain\\fs2\\cell\\row\n");
+    spacer(C, 120);
+    int saved_tight = C->tight;
+    C->tight = 1;
+    for (const md_node *d = doc->note; d; d = d->note) {
+        if (in_raw(opt, d)) {
+            if (raw_here) raw_region(C);
+            raw_here = 0;
+            continue;
+        }
+        block_note(C, d);
+    }
+    if (raw_here) raw_region(C);
+    C->tight = saved_tight;
+    C->opt = opt;
+}
+
 /* Top level: like blocks(), with the raw region (if any) in place of the
- * blocks it covers. */
+ * blocks it covers, then the footnotes. */
 static void top_blocks(rtf_ctx *C, const md_node *doc)
 {
     const md_rtf_options *opt = C->opt;
     int raw = opt->raw_line >= 0, done = 0;
+    /* a raw region of footnote definitions only is shown with the notes */
+    int notes_only = 0;
+    if (raw) {
+        int covered = 0, other = 0;
+        for (const md_node *c = doc->first; c; c = c->next)
+            if (in_raw(opt, c)) {
+                covered = 1;
+                if (c->type != MD_FOOTNOTE_DEF) other = 1;
+            }
+        notes_only = covered && !other;
+    }
     for (const md_node *c = doc->first; c; c = c->next) {
-        if (raw && !done && c->line >= opt->raw_line) {
+        if (raw && !notes_only && !done && c->line >= opt->raw_line) {
             raw_region(C);
             done = 1;
         }
-        if (raw && c->line >= opt->raw_line && c->line < opt->raw_end) continue;
+        if (in_raw(opt, c)) continue;
+        if (c->type == MD_FOOTNOTE_DEF) continue; /* shown at the end */
         block_any(C, c);
     }
-    if (raw && !done) raw_region(C);
+    if (raw && !notes_only && !done) raw_region(C);
+    footnotes(C, doc, notes_only);
 }
 
 static void color_entry(mdbuf *o, unsigned long rgb)

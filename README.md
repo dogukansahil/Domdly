@@ -39,6 +39,10 @@
 - **Move blocks.** <kbd>Alt</kbd>+<kbd>Up</kbd> and <kbd>Alt</kbd>+<kbd>Down</kbd> move the paragraph, heading, table, code block or list item (with its sub-items) under the caret past its neighbour
 - **Paste from the web and Word.** Copied web pages, Word and Google Docs text arrive as Markdown, headings, links, lists and tables included. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> pastes plain text
 - **Room after the last block.** Click below a table, code block or picture at the end of the document (or press <kbd>Down</kbd>) and a new paragraph opens there, as in a word processor
+- **Safe with sync tools.** When an open file is changed on disk (by Syncthing, Dropbox, Git or another editor), Domdly reloads it if you have no unsaved changes, asks *Reload from disk* or *Keep my version* if you do, and warns before <kbd>Ctrl</kbd>+<kbd>S</kbd> would overwrite a newer copy. Auto Save never writes over a change made elsewhere
+- **Syntax coloring in the Edit view.** Headings, emphasis, code, links, lists, quotes, front matter and footnotes are colored in all three themes; *View > Syntax Coloring* turns it off
+- **Paste screenshots.** <kbd>Ctrl</kbd>+<kbd>V</kbd> with a picture on the clipboard saves it next to the document as `Pasted-YYYYMMDD-HHMMSS.png` and links it
+- **Front matter and footnotes.** The YAML block at the top of Obsidian, Hugo and Jekyll notes is shown as a small properties box (and left out of HTML and PDF exports); GitHub style footnotes (`[^1]`) become superscript numbers with the notes at the end of the document
 - **Never lose work.** Unsaved changes are copied to a recovery folder a few seconds after you stop typing and come back after a crash or power cut. *File > Auto Save* saves documents that have a file on their own
 - **Spell check** on Windows with the dictionaries that come with Windows: red wavy underlines, suggestions and *Add to Dictionary* on right click; code and links are left alone. Choose the language in *View > Spell Check Language*
 - **Outline.** The sidebar switches between *Files* and *Outline* (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>): the headings of the document, a click away
@@ -49,11 +53,11 @@
 - **Drop a file anywhere** on the window to open it. **Drop a picture** (PNG, JPEG, GIF, BMP, WebP, SVG) on the document to link it as a Markdown image, `![name](pics/name.png)`: the path is relative to the document once it is saved, and spaces are written as `%20` so the link stays valid Markdown. In the Edit view it goes where it is dropped, in the Read view into a new paragraph below the block under the pointer
 - **HTML inside Markdown is shown too.** Centred logos (`<p align="center">`), `<img width="...">`, `<b>`, `<i>`, `<kbd>`, `<br>`, links, headings, lists, tables and `<details>` look as intended. Scripts and other active content are left out, see [Security](#security)
 - CommonMark style Markdown plus the common GitHub extensions:
-  headings, emphasis, strikethrough, inline code, fenced and indented code blocks, block quotes, nested and ordered lists, task lists, tables with column alignment, links, reference links, autolinks, bare URLs, images, entities and HTML (shown safely, see below)
+  headings, emphasis, strikethrough, inline code, fenced and indented code blocks, block quotes, nested and ordered lists, task lists, tables with column alignment, footnotes, YAML front matter, links, reference links, autolinks, bare URLs, images, entities and HTML (shown safely, see below)
 - Local images (PNG, JPEG, GIF, BMP) shown inline, paths relative to the document
 - Clickable links: web links open in your browser, links to other `.md` files open in Domdly, `#heading` links jump inside the document
 - Formatting shortcuts, automatic list continuation, find and replace
-- Print (<kbd>Ctrl</kbd>+<kbd>P</kbd>), export to PDF or to a self-contained HTML page, or copy the document as HTML
+- Print (<kbd>Ctrl</kbd>+<kbd>P</kbd>), export to PDF or to a single-file HTML page with the style sheet and the local pictures embedded (web pictures stay links), or copy the document as HTML (picture paths kept)
 - A context menu on right click with clipboard, formatting, paragraph and table commands
 - Keeps the file's line endings (LF or CRLF) and saves as UTF-8; reads UTF-8, UTF-16 and ANSI files
 - Recent files, zoom, word wrap; the menu opens from the header button or with <kbd>Alt</kbd>
@@ -81,7 +85,7 @@ Domdly does not take over the `.md` file type if another program already owns it
 Download `domdly_<version>_amd64.deb` from the [latest release](https://github.com/dogukansahil/Domdly/releases/latest) and install it:
 
 ```sh
-sudo apt install ./domdly_1.2.0_amd64.deb
+sudo apt install ./domdly_1.3.0_amd64.deb
 ```
 
 Domdly then appears in the applications menu and in *Open With* for Markdown files. `sudo apt remove domdly` removes it. Settings and open tabs are kept in `~/.config/domdly/`.
@@ -90,13 +94,14 @@ Domdly then appears in the applications menu and in *Open With* for Markdown fil
   <img src="docs/images/linux.png" alt="Domdly on Linux (Debian 13, GTK 3) with the files sidebar, showing HTML inside a Markdown file" width="720">
 </p>
 
-The Linux version is built on GTK 3, the toolkit of the Debian desktop, and has tabs, the Edit and Read views (`Ctrl+E`), the three themes, Save as Markdown, PDF or HTML, drag and drop, one window for every file you open and the same shortcuts as on Windows. Editing directly in the Read view, as in a word processor, is Windows only for now: on Linux the Read view is for reading and text is changed in the Edit view, where the table picker and table commands, slash commands, block moving, HTML paste, the outline, printing, crash recovery and Auto Save work as on Windows. Spell checking is Windows only, because GTK 3 has none built in. The Linux build is tested on Debian 13 (trixie) with GTK 3.24: building, installing the package, the views, themes, tabs, reopening closed tabs, HTML and PDF export.
+The Linux version is built on GTK 3, the toolkit of the Debian desktop, and has tabs, the Edit and Read views (`Ctrl+E`), the three themes, Save as Markdown, PDF or HTML, drag and drop, one window for every file you open and the same shortcuts as on Windows. The Read view can be edited like a word processor, as on Windows, and the table picker and table commands, slash commands, block moving, HTML paste, picture paste, syntax coloring, the outline, printing, crash recovery, Auto Save and the check for files changed on disk work as on Windows. Spell checking is Windows only, because GTK 3 has none built in. The Linux build is tested on Debian 13 (trixie) with GTK 3.24: building, installing the package, the views, themes, tabs, reopening closed tabs, HTML and PDF export.
 
 ### Command line
 
 ```text
 Domdly.exe [file.md]              open a document
 Domdly.exe file.md --pdf out.pdf  convert to PDF without opening a window
+Domdly.exe file.md --html out.html convert to a single-file HTML page, pictures embedded
 Domdly.exe --portable [file.md]   run without the install offer
 Domdly.exe --install [--quiet]    install for all users (asks for elevation)
 Domdly.exe --uninstall [--quiet]  remove an installation
@@ -190,7 +195,7 @@ build.bat / build.sh  build scripts
 - [x] Editing in the Read view like a word processor
 - [x] Tabs
 - [x] Self-installing executable
-- [ ] Syntax coloring in the Edit view
+- [x] Syntax coloring in the Edit view
 - [x] PDF export
 - [x] Printing
 - [x] Table picker and table commands, slash commands, block moving
@@ -198,7 +203,7 @@ build.bat / build.sh  build scripts
 - [x] Outline, crash recovery and Auto Save
 - [x] Spell checking (Windows)
 - [x] Linux front end (GTK 3, Debian package)
-- [ ] Editing in the Read view on Linux
+- [x] Editing in the Read view on Linux
 - [ ] macOS front end
 
 Ideas and pull requests are welcome; please read [CONTRIBUTING.md](CONTRIBUTING.md) first.

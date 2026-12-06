@@ -14,6 +14,29 @@ Every change that reaches `main` is listed under *Unreleased* first. A release m
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-06
+
+### Added
+
+- Files changed on disk: Domdly watches every open file. When another program or device changes it (Syncthing, Dropbox, Git, another editor), a tab without unsaved changes is reloaded on its own, with the caret on the same line, a note in the status bar and one undo step back to the old text. A tab with unsaved changes asks *Reload from disk* or *Keep my version*. Saving over a copy that changed since it was opened asks *Overwrite*, *Reload* or *Cancel* first, and Auto Save never writes over a change made elsewhere. A deleted file keeps its text and is marked as modified. Windows and Linux.
+- Syntax coloring in the Edit view: headings, emphasis, inline code and code blocks, links and pictures, list markers and task boxes, quotes, tables, HTML, front matter and footnotes are colored in the Light, Dark navy and Night themes. *View > Syntax Coloring* turns it off. Coloring never adds undo steps or marks the document as modified, and large files are colored around the visible lines. Windows and Linux.
+- Pasting pictures: `Ctrl+V` with a screenshot or another picture on the clipboard saves it next to the document as `Pasted-YYYYMMDD-HHMMSS.png` and inserts the Markdown link at the caret (in the Read view, below the current block). A document that was never saved asks for a file name first. Picture files copied in the file manager are linked where they are. Windows and Linux.
+- YAML front matter: the `---` block at the top of Obsidian, Hugo and Jekyll notes is recognised instead of being drawn as a rule and a heading. The Read view shows it as a small, muted properties box (click it to edit the YAML); HTML and PDF exports and printing leave it out, and the outline ignores it. Windows and Linux.
+- Footnotes in the GitHub style: `[^label]` references become superscript numbers in the order they first appear, and the notes are listed at the end of the document, in the Read view, in PDF and print, and in HTML with back links. A click on a number (`Ctrl`+click on Windows) jumps to its note; `Ctrl`+click on `[^label]` in the Edit view jumps to the definition. Windows and Linux.
+- Linux: the Read view can be edited like a word processor, as on Windows: typing, Enter, joining blocks, formatting commands and the formatting toolbar, slash commands, pasting, undo and redo, table cells with Tab and the table commands, task boxes that tick on a click. Pictures, HTML, the front matter and footnote definitions open as Markdown source when clicked.
+- HTML export is now a single file: local pictures are embedded in the page (`data:` URLs), so an exported page can be sent on its own. Web pictures stay links, and missing files or files over 20 MB keep their path. *Copy as HTML* keeps paths. Windows and Linux.
+- `--html out.html` on the command line converts a document to HTML without opening a window, like `--pdf`. `md2html` embeds pictures too; `--no-embed` keeps the paths.
+- Core modules: `md_highlight.c` (the Edit view coloring, shared by every front end), front matter properties (`md_properties_parse()`), footnotes in the parse tree, base64 and picture type detection for the HTML export, with tests (250 in all).
+
+### Fixed
+
+- Linux: after switching tabs, the title, status bar and outline sometimes still showed the previous tab.
+- Linux: switching to the Read view with front matter at the top could leave the view scrolled sideways.
+- Windows: the spell checker leaves front matter and footnote labels alone.
+- Read view, Enter: Enter at the start of a paragraph, heading or quote paragraph now opens an empty paragraph above it instead of leaving stray blank lines in the source; Enter at the end of a paragraph that ends in inline code, at the end of a list item with sub-items, and in a new empty tab without a click work again; an empty list item ends the list without leaving an extra blank line, and a new paragraph after a list item no longer runs into the next item; Enter after an ordered item writes the next number (`3.` after `2.`); Shift+Enter inserts a line break instead of splitting the paragraph. Windows and Linux.
+- Linux, Read view: Enter on a rule, picture, HTML block, the properties box, a table edge or after the last block, Ctrl+Enter in code blocks, headings and table cells, Enter on a list bullet, and Enter on an empty paragraph inside a quote (which now leaves the quote) did nothing or inserted a raw line break.
+- Windows: in the Dark and Night themes the properties box no longer draws its text in black (RichEdit ignores the text color in cells with a dark shade).
+
 ## [1.2.0] - 2026-11-30
 
 ### Added
@@ -101,7 +124,9 @@ First public version.
 - Separate build outputs: `build/windows/` (`build.bat`) and `build/linux/` (`build.sh`).
 - Repository cover image (`docs/images/cover.png`, 1280 x 640) drawn by `tools/mkcover.c`.
 
-[Unreleased]: https://github.com/dogukansahil/Domdly/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/dogukansahil/Domdly/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/dogukansahil/Domdly/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/dogukansahil/Domdly/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/dogukansahil/Domdly/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/dogukansahil/Domdly/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/dogukansahil/Domdly/compare/v1.0.0...v1.1.0

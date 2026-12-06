@@ -35,6 +35,7 @@ typedef struct app_settings {
     int fmt_bar;         /* the formatting toolbar is shown */
     int spell_check;     /* red underlines under misspelled words (Windows spell checker) */
     int auto_save;       /* documents with a file are saved by themselves */
+    int syntax_color;    /* the Edit view colors the Markdown syntax */
     int side_mode;       /* the sidebar shows the files (0) or the outline (1) */
     WCHAR spell_lang[86];/* spell check language ("en-US"); empty = automatic */
     int tree_width;      /* its width at 96 DPI */

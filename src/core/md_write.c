@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "md_write.h"
+#include "markdown.h"
 
 #include <string.h>
 
@@ -204,6 +205,24 @@ static void write_code(writer *w, const md_run *runs, size_t from, size_t to)
     w->line_start = 0;
 }
 
+static int is_footnote(const md_run *r)
+{
+    if (r->flags & MD_RUN_BREAK) return 0;
+    if (r->flags & MD_RUN_FOOTNOTE) return r->url != NULL;
+    size_t k = sizeof MD_FOOTNOTE_LINK_PREFIX - 1;
+    return (r->flags & MD_RUN_LINK) && r->url && strncmp(r->url, MD_FOOTNOTE_LINK_PREFIX, k) == 0;
+}
+
+static void footnote_label(const md_run *r, mdbuf *out)
+{
+    if (!md_footnote_link_label(r->url, out)) mdbuf_puts(out, r->url);
+}
+
+static int same_url(const char *a, const char *b)
+{
+    return a && b && strcmp(a, b) == 0;
+}
+
 static int is_autolink_target(const char *u)
 {
     return strstr(u, "://") != NULL || strncmp(u, "mailto:", 7) == 0;
@@ -265,6 +284,24 @@ void md_write_inline(const md_run *runs, size_t n, int table_cell, const char *b
         }
         if (!r->len) {
             i++;
+            continue;
+        }
+        if (is_footnote(r)) {
+            /* a footnote reference: its label, not its number */
+            mdbuf label;
+            mdbuf_init(&label);
+            footnote_label(r, &label);
+            set_style(&w, r->flags & EMPH & ~MD_RUN_CODE, NULL);
+            puts_(&w, "[^");
+            for (size_t k = 0; k < label.len; k++) /* characters a label cannot hold */
+                if ((unsigned char)label.data[k] > ' ' && label.data[k] != '[' && label.data[k] != ']')
+                    put(&w, label.data + k, 1);
+            puts_(&w, "]");
+            w.line_start = 0;
+            size_t j = i + 1;
+            while (j < n && is_footnote(&runs[j]) && same_url(runs[j].url, r->url)) j++;
+            mdbuf_free(&label);
+            i = j;
             continue;
         }
         if ((r->flags & MD_RUN_LINK) && r->url && !(r->flags & (EMPH | MD_RUN_CODE)) &&

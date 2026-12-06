@@ -33,7 +33,7 @@ if errorlevel 1 goto no_vs
 :have_cl
 if not exist build\windows\obj mkdir build\windows\obj
 
-set "CORE=src\core\mdbuf.c src\core\markdown.c src\core\render_html.c src\core\render_rtf.c src\core\md_write.c src\core\md_html.c src\core\md_edit.c src\core\html2md.c"
+set "CORE=src\core\mdbuf.c src\core\markdown.c src\core\render_html.c src\core\render_rtf.c src\core\md_write.c src\core\md_html.c src\core\md_edit.c src\core\html2md.c src\core\md_highlight.c"
 set "WARN=/W4 /wd4100 /wd4996"
 set "COMMON=/nologo /std:c11 /utf-8 %WARN% /Isrc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN"
 

@@ -77,8 +77,22 @@ typedef struct md_rtf_options {
     int raw_line, raw_end;
     const char *raw_text;
     size_t raw_len;
+    /* Leave YAML front matter out (for printing and PDF, like the HTML
+     * export). By default it is shown as a small two-column properties box
+     * at the top, with one block marker for the MD_FRONT_MATTER node. */
+    int hide_front_matter;
     void *user;
 } md_rtf_options;
+
+/* Footnotes: a reference is a superscript number written as a link to
+ * MD_FOOTNOTE_LINK_PREFIX + label (see markdown.h), so the run reader of
+ * an editable view gets it back as a link run that md_write_inline() turns
+ * into "[^label]". The referenced definitions follow the document after a
+ * thin rule, numbered and in a smaller font; each definition is one block
+ * with one marker (its MD_FOOTNOTE_DEF node), the blocks inside it have
+ * none. When the raw region covers only footnote definitions it is shown
+ * there, in place of the first of them, instead of at their source
+ * position. */
 
 void md_rtf_default_options(md_rtf_options *opt, int dark);
 void md_render_rtf(const md_node *doc, const md_rtf_options *opt, mdbuf *out);

@@ -15,8 +15,9 @@ cd "$(dirname "$0")"
 CC="${CC:-cc}"
 CFLAGS="${CFLAGS:--O2 -Wall -Wextra}"
 OUT=build/linux
-CORE="src/core/mdbuf.c src/core/markdown.c src/core/render_html.c src/core/render_rtf.c src/core/md_write.c src/core/md_html.c src/core/md_edit.c src/core/html2md.c"
+CORE="src/core/mdbuf.c src/core/markdown.c src/core/render_html.c src/core/render_rtf.c src/core/md_write.c src/core/md_html.c src/core/md_edit.c src/core/html2md.c src/core/md_highlight.c"
 VERSION=$(sed -n 's/^#define DOMDLY_VERSION_STR *"\(.*\)"/\1/p' src/version.h)
+GTK_SRC="src/platform/gtk/main.c src/platform/gtk/highlight.c"
 MODE="${1:-app}"
 
 if [ "$MODE" = "clean" ]; then
@@ -51,7 +52,7 @@ fi
 
 echo "[4/4] Building domdly (GTK 3)..."
 # shellcheck disable=SC2046,SC2086
-$CC -std=c11 $CFLAGS -Isrc src/platform/gtk/main.c $CORE $(pkg-config --cflags --libs gtk+-3.0) -lm -o "$OUT/domdly"
+$CC -std=c11 $CFLAGS -Isrc $GTK_SRC $CORE $(pkg-config --cflags --libs gtk+-3.0) -lm -o "$OUT/domdly"
 echo "Done: $OUT/domdly"
 
 if [ "$MODE" = "deb" ]; then

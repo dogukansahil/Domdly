@@ -41,6 +41,7 @@ void settings_load(app_settings *s)
     s->tree_width = 240;
     s->fmt_bar = 1;
     s->spell_check = 1;
+    s->syntax_color = 1;
 
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) {
@@ -68,6 +69,7 @@ void settings_load(app_settings *s)
     s->fmt_bar = get_dword(k, L"FormatBar", s->fmt_bar) != 0;
     s->spell_check = get_dword(k, L"SpellCheck", s->spell_check) != 0;
     s->auto_save = get_dword(k, L"AutoSave", 0) != 0;
+    s->syntax_color = get_dword(k, L"SyntaxColoring", s->syntax_color) != 0;
     s->side_mode = clamp(get_dword(k, L"SidebarMode", 0), 0, 1);
     {
         DWORD size = sizeof s->spell_lang - sizeof(WCHAR), type = 0;
@@ -130,6 +132,7 @@ void settings_save(const app_settings *s)
     set_dword(k, L"FormatBar", s->fmt_bar);
     set_dword(k, L"SpellCheck", s->spell_check);
     set_dword(k, L"AutoSave", s->auto_save);
+    set_dword(k, L"SyntaxColoring", s->syntax_color);
     set_dword(k, L"SidebarMode", s->side_mode);
     if (s->spell_lang[0])
         RegSetValueExW(k, L"SpellLanguage", 0, REG_SZ, (const BYTE *)s->spell_lang,

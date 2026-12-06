@@ -144,9 +144,19 @@ typedef struct md_ref {
     char *title;
 } md_ref;
 
+typedef struct md_note {
+    char *label;  /* normalized */
+    md_node *def;
+} md_note;
+
 typedef struct md_parser {
     md_ref *refs;
     size_t  nrefs, caprefs;
+    md_note *notes;
+    size_t  nnotes, capnotes;
+    int     numbered;   /* footnotes numbered so far */
+    md_node *note_tail; /* last numbered definition (the chain is doc->note) */
+    md_node *doc;
 } md_parser;
 
 /* Lower-cases ASCII and collapses whitespace, as CommonMark label matching. */
@@ -208,6 +218,52 @@ static void ref_add(md_parser *P, const char *label, size_t ln, const char *url,
     r->label = normalize_label(label, ln);
     r->url = unescape(url, un);
     r->title = has_title ? unescape(title, tn) : NULL;
+}
+
+static md_note *note_find(const md_parser *P, const char *label, size_t n)
+{
+    char *key = normalize_label(label, n);
+    md_note *found = NULL;
+    if (*key) {
+        for (size_t i = 0; i < P->nnotes; i++) {
+            if (strcmp(P->notes[i].label, key) == 0) {
+                found = &P->notes[i];
+                break;
+            }
+        }
+    }
+    free(key);
+    return found;
+}
+
+/* Registers a footnote definition; returns 0 when the label is taken. */
+static int note_add(md_parser *P, const char *label, size_t n, md_node *def)
+{
+    if (note_find(P, label, n)) return 0; /* first definition wins */
+    if (P->nnotes == P->capnotes) {
+        P->capnotes = P->capnotes ? P->capnotes * 2 : 8;
+        P->notes = (md_note *)md_xrealloc(P->notes, P->capnotes * sizeof *P->notes);
+    }
+    md_note *x = &P->notes[P->nnotes++];
+    x->label = normalize_label(label, n);
+    x->def = def;
+    return 1;
+}
+
+/* A reference to def: numbers the note on its first reference and links it
+ * into the chain of numbered notes. */
+static void note_reference(md_parser *P, md_node *def, md_node *ref)
+{
+    if (!def->start) {
+        def->start = ++P->numbered;
+        if (P->note_tail) P->note_tail->note = def;
+        else if (P->doc) P->doc->note = def;
+        P->note_tail = def;
+    }
+    def->level++;
+    ref->start = def->start;
+    ref->level = def->level;
+    ref->note = def;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -509,6 +565,22 @@ static int parse_delim_row(line_t l, md_align *al, size_t *ncols)
     return 1;
 }
 
+/* "[^label]:" at the start of a line: a footnote definition. Sets the label
+ * and the offset where its text starts. */
+static int det_fndef(line_t l, line_t *label, size_t *text)
+{
+    size_t i = ln_indent(l);
+    if (i > 3 || i + 2 >= l.n || l.p[i] != '[' || l.p[i + 1] != '^') return 0;
+    size_t k = i + 2;
+    while (k < l.n && k - i < 1000 && l.p[k] != ']' && l.p[k] != '[' && !c_space((unsigned char)l.p[k])) k++;
+    if (k == i + 2 || k + 1 >= l.n || l.p[k] != ']' || l.p[k + 1] != ':') return 0;
+    *label = ln_make(l.p + i + 2, k - i - 2);
+    k += 2;
+    while (k < l.n && l.p[k] == ' ') k++;
+    *text = k;
+    return 1;
+}
+
 static int is_block_start(line_t l)
 {
     int level;
@@ -524,6 +596,7 @@ static int is_block_start(line_t l)
     if (det_list(l, &lm) && !lm.empty) return 1;
     h = det_html(l);
     if (h == 2 || h == 3) return 1;
+    if (det_fndef(l, &c, &flen)) return 1;
     return 0;
 }
 
@@ -849,6 +922,57 @@ static void parse_blocks(md_parser *P, md_node *parent, const char *s, size_t n,
             node_append(cur_list, item);
             i = end;
             continue;
+        }
+
+        /* Footnote definition (GitHub extension). */
+        {
+            line_t label;
+            size_t at;
+            if (nest_ok && det_fndef(l, &label, &at)) {
+                close_para(parent, &para, &in_para, para_line);
+                mdbuf sub;
+                mdbuf_init(&sub);
+                line_t first = ln_from(l, at);
+                put_line(&sub, first);
+                size_t j = i + 1, pend = 0, last = i;
+                int last_text = !ln_blank(first);
+                while (j < L.n) {
+                    line_t q = L.v[j];
+                    if (ln_blank(q)) {
+                        pend++;
+                        j++;
+                        continue;
+                    }
+                    line_t lb;
+                    size_t ta;
+                    size_t qi = ln_indent(q);
+                    if (qi >= 4) {
+                        /* lazy lines may follow paragraph text, not code */
+                        last_text = qi < 8 || (last_text && pend == 0);
+                        for (; pend; pend--) mdbuf_putc(&sub, '\n');
+                        put_line(&sub, ln_from(q, 4));
+                        last = j++;
+                        continue;
+                    }
+                    if (pend == 0 && last_text && !is_block_start(q) && !det_fndef(q, &lb, &ta)) {
+                        put_line(&sub, ln_from(q, qi));
+                        last = j++;
+                        continue;
+                    }
+                    break;
+                }
+                md_node *def = node_new(MD_FOOTNOTE_DEF);
+                def->line = lineno;
+                def->end_line = base_line + (int)last;
+                def->info = md_xstrndup(label.p, label.n);
+                node_append(parent, def);
+                note_add(P, label.p, label.n, def);
+                parse_blocks(P, def, sub.data, sub.len, lineno, depth + 1);
+                mdbuf_free(&sub);
+                cur_list = NULL;
+                i = last + 1;
+                continue;
+            }
         }
 
         /* HTML block. */
@@ -1509,6 +1633,18 @@ static void parse_inline(md_parser *P, md_node *parent, const char *s, size_t n)
             break;
 
         case '[': {
+            if (i + 2 < n && s[i + 1] == '^' && P->nnotes) {
+                size_t k = i + 2;
+                while (k < n && k - i < 1000 && s[k] != ']' && s[k] != '[' && !c_space((unsigned char)s[k])) k++;
+                md_note *note = (k > i + 2 && k < n && s[k] == ']') ? note_find(P, s + i + 2, k - i - 2) : NULL;
+                if (note) {
+                    md_node *ref = add_inline(&I, MD_FOOTNOTE_REF, NULL, 0);
+                    ref->info = md_xstrndup(s + i + 2, k - i - 2);
+                    note_reference(P, note->def, ref);
+                    I.i = k + 1;
+                    break;
+                }
+            }
             md_node *t = add_inline(&I, MD_TEXT, "[", 1);
             push_bracket(&I, t, 0, i + 1);
             I.i++;
@@ -1649,10 +1785,52 @@ static void parse_inlines_tree(md_parser *P, md_node *node)
         case MD_TABLE_ROW:
             parse_inlines_tree(P, c);
             break;
-        default:
+        default: /* footnote definitions are done afterwards, see md_parse() */
             break;
         }
     }
+}
+
+/* Inline content of the footnote definitions in and under n (paragraphs
+ * already parsed have no text left, so repeating is harmless). */
+static void inlines_of_notes(md_parser *P, md_node *n)
+{
+    if (n->type == MD_FOOTNOTE_DEF) parse_inlines_tree(P, n);
+    for (md_node *c = n->first; c; c = c->next) {
+        if (c->type >= MD_TEXT) break;
+        if (c->first) inlines_of_notes(P, c);
+    }
+}
+
+/* Front matter: "---" on the first line, closed by "---" or "...". Returns
+ * the number of bytes it takes (0 when there is none) and adds the node. */
+static size_t front_matter(md_node *doc, const char *s, size_t n, int *lines)
+{
+    size_t i = 0;
+    int line = 0;
+    size_t yaml = 0;
+    while (i <= n) {
+        size_t j = i;
+        while (j < n && s[j] != '\n') j++;
+        line_t l = ln_make(s + i, j - i);
+        while (l.n && l.p[l.n - 1] == ' ') l.n--;
+        int three = l.n == 3 && (memcmp(l.p, "---", 3) == 0 || (line > 0 && memcmp(l.p, "...", 3) == 0));
+        if (line == 0) {
+            if (!three || l.p[0] != '-') return 0;
+            yaml = j + 1;
+        } else if (three) {
+            md_node *fm = node_text(MD_FRONT_MATTER, s + (yaml < i ? yaml : i), yaml < i ? i - yaml : 0);
+            fm->line = 0;
+            fm->end_line = line;
+            node_append(doc, fm);
+            *lines = line + 1;
+            return j < n ? j + 1 : n;
+        }
+        if (j >= n) break;
+        i = j + 1;
+        line++;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1693,8 +1871,23 @@ md_node *md_parse(const char *src, size_t len)
     md_parser P;
     memset(&P, 0, sizeof P);
     md_node *doc = node_new(MD_DOCUMENT);
-    parse_blocks(&P, doc, norm.data ? norm.data : "", norm.len, 0, 0);
+    P.doc = doc;
+    const char *text = norm.data ? norm.data : "";
+    int fm_lines = 0;
+    size_t fm = front_matter(doc, text, norm.len, &fm_lines);
+    parse_blocks(&P, doc, text + fm, norm.len - fm, fm_lines, 0);
     parse_inlines_tree(&P, doc);
+
+    /* Footnote text, in number order so that notes first referenced from
+     * other notes are numbered after them (the chain grows meanwhile), then
+     * the notes nobody refers to. */
+    for (md_node *d = doc->note; d; d = d->note) parse_inlines_tree(&P, d);
+    if (P.nnotes) {
+        md_node *tail = P.note_tail;
+        inlines_of_notes(&P, doc);
+        /* notes first referenced from unreferenced ones */
+        for (md_node *d = tail ? tail->note : doc->note; d; d = d->note) inlines_of_notes(&P, d);
+    }
 
     for (size_t r = 0; r < P.nrefs; r++) {
         free(P.refs[r].label);
@@ -1702,6 +1895,8 @@ md_node *md_parse(const char *src, size_t len)
         free(P.refs[r].title);
     }
     free(P.refs);
+    for (size_t k = 0; k < P.nnotes; k++) free(P.notes[k].label);
+    free(P.notes);
     mdbuf_free(&norm);
     return doc;
 }
@@ -1770,4 +1965,235 @@ int md_block_span(const md_node *doc, const char *text, size_t len, int *first, 
     *last = l;
     *end = e;
     return any;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Front matter properties                                                  */
+/* ------------------------------------------------------------------------ */
+
+typedef struct prop_list {
+    md_property *v;
+    size_t n, cap;
+} prop_list;
+
+static void prop_add(prop_list *L, const char *k, size_t kn, mdbuf *value)
+{
+    if (L->n == L->cap) {
+        L->cap = L->cap ? L->cap * 2 : 8;
+        L->v = (md_property *)md_xrealloc(L->v, L->cap * sizeof *L->v);
+    }
+    L->v[L->n].key = md_xstrndup(k, kn);
+    L->v[L->n].value = value->data ? mdbuf_detach(value) : md_xstrndup("", 0);
+    L->n++;
+}
+
+/* Appends a YAML scalar without its quotes. */
+static void yaml_scalar(line_t t, mdbuf *out)
+{
+    t = ln_trim(t);
+    if (t.n >= 2 && t.p[0] == '"' && t.p[t.n - 1] == '"') {
+        for (size_t i = 1; i + 1 < t.n; i++) {
+            char c = t.p[i];
+            if (c == '\\' && i + 2 < t.n) {
+                c = t.p[++i];
+                if (c == 'n') c = ' ';
+                else if (c == 't') c = ' ';
+            }
+            mdbuf_putc(out, c);
+        }
+    } else if (t.n >= 2 && t.p[0] == '\'' && t.p[t.n - 1] == '\'') {
+        for (size_t i = 1; i + 1 < t.n; i++) {
+            mdbuf_putc(out, t.p[i]);
+            if (t.p[i] == '\'' && i + 2 < t.n && t.p[i + 1] == '\'') i++;
+        }
+    } else {
+        /* a plain scalar ends at " #" (a comment) */
+        size_t e = t.n;
+        for (size_t i = 0; i + 1 < t.n; i++)
+            if (t.p[i] == ' ' && t.p[i + 1] == '#') {
+                e = i;
+                break;
+            }
+        mdbuf_put(out, t.p, ln_trim(ln_make(t.p, e)).n);
+    }
+}
+
+/* "[a, 'b, c', d]" -> "a, b, c, d" (one level, quotes respected). */
+static void yaml_flow_list(line_t t, mdbuf *out)
+{
+    size_t start = 1, end = t.n - 1;
+    char quote = 0;
+    int items = 0;
+    for (size_t i = 1; i <= end; i++) {
+        char c = i < end ? t.p[i] : ',';
+        if (quote) {
+            if (c == quote) quote = 0;
+            if (i < end) continue;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == ',' || i == end) {
+            line_t item = ln_trim(ln_make(t.p + start, i - start));
+            if (item.n) {
+                if (items++) mdbuf_puts(out, ", ");
+                yaml_scalar(item, out);
+            }
+            start = i + 1;
+        }
+    }
+}
+
+static void yaml_value(line_t t, mdbuf *out)
+{
+    t = ln_trim(t);
+    if (t.n >= 2 && t.p[0] == '[' && t.p[t.n - 1] == ']') yaml_flow_list(t, out);
+    else yaml_scalar(t, out);
+}
+
+md_property *md_properties_parse(const char *yaml, size_t len, size_t *count)
+{
+    prop_list L = {NULL, 0, 0};
+    lines_t lines;
+    lines_split(&lines, yaml ? yaml : "", yaml ? len : 0);
+    size_t i = 0;
+    while (i < lines.n) {
+        line_t l = lines.v[i];
+        if (l.n && l.p[l.n - 1] == '\r') l.n--;
+        line_t t = ln_trim(l);
+        if (!t.n || t.p[0] == '#') {
+            i++;
+            continue;
+        }
+        mdbuf value;
+        mdbuf_init(&value);
+        /* the key: up to ':' followed by a space or the end of the line */
+        size_t k = 0, colon = 0;
+        int found = 0;
+        if (ln_indent(l) == 0) {
+            char quote = (t.p[0] == '"' || t.p[0] == '\'') ? t.p[0] : 0;
+            k = quote ? 1 : 0;
+            if (quote) {
+                while (k < t.n && t.p[k] != quote) k++;
+                if (k < t.n) k++;
+            }
+            for (; k < t.n; k++)
+                if (t.p[k] == ':' && (k + 1 == t.n || t.p[k + 1] == ' ')) {
+                    colon = k;
+                    found = colon > 0;
+                    break;
+                }
+        }
+        if (!found) {
+            mdbuf_put(&value, t.p, t.n);
+            prop_add(&L, "", 0, &value);
+            i++;
+            continue;
+        }
+        mdbuf key;
+        mdbuf_init(&key);
+        yaml_scalar(ln_make(t.p, colon), &key);
+        line_t rest = ln_trim(ln_from(t, colon + 1));
+        i++;
+        /* nested lines: block lists, block scalars, maps */
+        size_t j = i;
+        while (j < lines.n) {
+            line_t q = lines.v[j];
+            if (q.n && q.p[q.n - 1] == '\r') q.n--;
+            if (!ln_blank(q) && ln_indent(q) == 0 && !(q.p[0] == '-' && (q.n == 1 || q.p[1] == ' '))) break;
+            j++;
+        }
+        while (j > i && ln_blank(lines.v[j - 1])) j--;
+        int block = rest.n >= 1 && (rest.p[0] == '|' || rest.p[0] == '>');
+        if (rest.n && !block) {
+            yaml_value(rest, &value);
+            for (size_t m = i; m < j; m++) { /* a plain scalar folded over lines */
+                line_t q = lines.v[m];
+                if (q.n && q.p[q.n - 1] == '\r') q.n--;
+                q = ln_trim(q);
+                if (!q.n) continue;
+                mdbuf_putc(&value, ' ');
+                mdbuf_put(&value, q.p, q.n);
+            }
+        } else {
+            int items = 0;
+            for (size_t m = i; m < j; m++) {
+                line_t q = lines.v[m];
+                if (q.n && q.p[q.n - 1] == '\r') q.n--;
+                q = ln_trim(q);
+                if (!q.n || (!block && q.p[0] == '#')) continue;
+                if (items++) mdbuf_puts(&value, block && rest.p[0] == '|' ? "\n" : block ? " " : ", ");
+                if (!block && q.p[0] == '-' && (q.n == 1 || q.p[1] == ' ')) yaml_value(ln_from(q, 1), &value);
+                else if (block) mdbuf_put(&value, q.p, q.n);
+                else yaml_value(q, &value);
+            }
+        }
+        prop_add(&L, key.data ? key.data : "", key.len, &value);
+        mdbuf_free(&key);
+        mdbuf_free(&value);
+        i = j;
+    }
+    free(lines.v);
+    *count = L.n;
+    return L.v;
+}
+
+md_property *md_front_matter_properties(const md_node *fm, size_t *count)
+{
+    *count = 0;
+    if (!fm || fm->type != MD_FRONT_MATTER) return NULL;
+    return md_properties_parse(fm->text, fm->len, count);
+}
+
+void md_properties_free(md_property *props, size_t count)
+{
+    if (!props) return;
+    for (size_t i = 0; i < count; i++) {
+        free(props[i].key);
+        free(props[i].value);
+    }
+    free(props);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Footnote link addresses                                                  */
+/* ------------------------------------------------------------------------ */
+
+void md_footnote_link(const char *label, size_t len, mdbuf *out)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    mdbuf_puts(out, MD_FOOTNOTE_LINK_PREFIX);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)label[i];
+        if (c <= ' ' || c >= 0x7F || c == '%' || c == '"' || c == '\\' || c == '{' || c == '}') {
+            mdbuf_putc(out, '%');
+            mdbuf_putc(out, hex[c >> 4]);
+            mdbuf_putc(out, hex[c & 15]);
+        } else {
+            mdbuf_putc(out, (char)c);
+        }
+    }
+}
+
+static int hex_value(int c)
+{
+    if (c_digit(c)) return c - '0';
+    c = c_lower(c);
+    return (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+}
+
+int md_footnote_link_label(const char *url, mdbuf *out)
+{
+    size_t k = strlen(MD_FOOTNOTE_LINK_PREFIX);
+    if (!url || strncmp(url, MD_FOOTNOTE_LINK_PREFIX, k) != 0) return 0;
+    for (const char *p = url + k; *p; p++) {
+        int a, b;
+        if (*p == '%' && (a = hex_value((unsigned char)p[1])) >= 0 && (b = hex_value((unsigned char)p[2])) >= 0) {
+            mdbuf_putc(out, (char)(a * 16 + b));
+            p += 2;
+        } else {
+            mdbuf_putc(out, *p);
+        }
+    }
+    return 1;
 }

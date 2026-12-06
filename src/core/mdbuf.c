@@ -109,3 +109,25 @@ char *mdbuf_detach(mdbuf *b)
     mdbuf_init(b);
     return p;
 }
+
+void md_base64(const unsigned char *data, size_t len, mdbuf *out)
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0;
+    mdbuf_reserve(out, (len + 2) / 3 * 4);
+    for (; i + 3 <= len; i += 3) {
+        unsigned v = (unsigned)data[i] << 16 | (unsigned)data[i + 1] << 8 | data[i + 2];
+        out->data[out->len++] = tab[v >> 18];
+        out->data[out->len++] = tab[(v >> 12) & 63];
+        out->data[out->len++] = tab[(v >> 6) & 63];
+        out->data[out->len++] = tab[v & 63];
+    }
+    if (i < len) {
+        unsigned v = (unsigned)data[i] << 16 | (i + 1 < len ? (unsigned)data[i + 1] << 8 : 0u);
+        out->data[out->len++] = tab[v >> 18];
+        out->data[out->len++] = tab[(v >> 12) & 63];
+        out->data[out->len++] = i + 1 < len ? tab[(v >> 6) & 63] : '=';
+        out->data[out->len++] = '=';
+    }
+    if (out->data) out->data[out->len] = '\0';
+}

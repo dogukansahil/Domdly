@@ -22,6 +22,7 @@
 #include <spellcheck.h>
 #include <tom.h>
 #include <uxtheme.h>
+#include <wincodec.h>
 #include <winhttp.h>
 
 #include <math.h>
@@ -37,6 +38,7 @@
 #include "core/md_write.h"
 #include "core/md_html.h"
 #include "core/md_edit.h"
+#include "core/md_highlight.h"
 #include "core/html2md.h"
 #include "install.h"
 #include "olecb.h"
@@ -63,6 +65,9 @@
 #define WM_APP_UPDATE  (WM_APP + 3) /* the update check has an answer */
 #define WM_APP_GAP     (WM_APP + 4) /* the Read view caret landed between blocks */
 #define WM_APP_SLASH   (WM_APP + 5) /* a key changed the text after the slash menu's "/" */
+#define WM_APP_FILE    (WM_APP + 8) /* lParam: file_event *, an open file changed on disk */
+#define WM_APP_EXTASK  (WM_APP + 9) /* ask about the active tab's file that changed on disk */
+#define TIMER_EXTRETRY 10 /* read a changed file again (it was locked) */
 #define GRID_CLASS     L"Domdly.Grid"
 #define SLASH_CLASS    L"Domdly.Slash"
 
@@ -173,8 +178,14 @@ typedef struct doc_tab {
     unsigned rec_id;  /* name of its crash recovery file */
     int rec_dirty;    /* changed since the recovery file was written */
     int rec_written;  /* a recovery file exists */
+    /* the file as last loaded or saved, to notice changes made elsewhere */
+    int st_valid;
+    unsigned long long st_time, st_size, st_hash;
+    int ext_state;    /* EXT_*: changed or deleted on disk, waiting for the user */
+    unsigned long long ext_time, ext_size, ext_hash; /* the changed file (EXT_CHANGED) */
 } doc_tab;
 static doc_tab g_tabs[MAX_TABS];
+enum { EXT_NONE, EXT_CHANGED, EXT_DELETED };
 static unsigned g_rec_next = 1; /* next recovery file number */
 static int g_ntabs = 1, g_cur;
 static RECT g_rc_tab[MAX_TABS], g_rc_tabx[MAX_TABS], g_rc_newtab;
@@ -184,6 +195,12 @@ static RECT g_rc_tab[MAX_TABS], g_rc_tabx[MAX_TABS], g_rc_newtab;
 #define COPYDATA_OPEN 0x444D4430 /* another Domdly process passes a file */
 
 static int tab_new(void);
+static int save_check_disk(void);
+static void stamp_saved(int i, unsigned long long hash);
+static void watch_sync(void);
+static int disk_differs(int i);
+static unsigned long long fnv64(const void *data, size_t n);
+static void tab_store(void);
 static int tab_is_blank(void);
 static int tab_find(const WCHAR *full);
 static void tab_activate(int i);
@@ -239,6 +256,8 @@ static int edit_table_tab(int back);
 static int paste_html_edit(HWND h);
 static int paste_html_read(void);
 static char *clipboard_html_md(void);
+static int paste_image(void);
+static int clipboard_image_kind(void);
 static void cmd_table_picker(void);
 static void cmd_move_block(int dir);
 static void table_op(int op);
@@ -517,9 +536,33 @@ static void set_menu_theme(int dark)
     if (flush) flush();
 }
 
+/* Formatting the Edit view (its font, spacing and the syntax colors) is not
+ * an edit: it stays out of the undo history, leaves the modified flag alone
+ * and its change notifications are ignored (g_coloring). */
+static int g_coloring;
+static HWND g_col_edit;              /* editor whose colors below are up to date */
+static LONG g_col_a = -1, g_col_b;   /* the character range they cover */
+
+static BOOL fmt_begin(HWND e, ITextDocument *tom)
+{
+    g_coloring++;
+    BOOL modified = (BOOL)SendMessageW(e, EM_GETMODIFY, 0, 0);
+    if (tom) tom->lpVtbl->Undo(tom, tomSuspend, NULL);
+    return modified;
+}
+
+static void fmt_end(HWND e, ITextDocument *tom, BOOL modified)
+{
+    if (tom) tom->lpVtbl->Undo(tom, tomResume, NULL);
+    SendMessageW(e, EM_SETMODIFY, modified, 0);
+    g_coloring--;
+}
+
 static void apply_editor_format(void)
 {
-    BOOL modified = (BOOL)SendMessageW(g_edit, EM_GETMODIFY, 0, 0);
+    if (!g_edit) return;
+    BOOL modified = fmt_begin(g_edit, g_tom);
+    if (g_col_edit == g_edit) g_col_edit = NULL; /* the colors are gone */
     CHARFORMAT2W cf;
     memset(&cf, 0, sizeof cf);
     cf.cbSize = sizeof cf;
@@ -532,16 +575,286 @@ static void apply_editor_format(void)
     SendMessageW(g_edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
     SendMessageW(g_edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
 
-    PARAFORMAT2 pf;
-    memset(&pf, 0, sizeof pf);
-    pf.cbSize = sizeof pf;
-    pf.dwMask = PFM_LINESPACING | PFM_TABSTOPS;
-    pf.bLineSpacingRule = 5; /* dyLineSpacing / 20 lines */
-    pf.dyLineSpacing = 27;
-    pf.cTabCount = MAX_TAB_STOPS;
-    for (int i = 0; i < MAX_TAB_STOPS; i++) pf.rgxTabs[i] = (i + 1) * g_tab_twips;
-    SendMessageW(g_edit, EM_SETPARAFORMAT, 0, (LPARAM)&pf);
-    SendMessageW(g_edit, EM_SETMODIFY, modified, 0);
+    /* line spacing and tab stops for every paragraph: in a rich text control
+       EM_SETPARAFORMAT would only reach the selected ones */
+    ITextRange *r = NULL;
+    ITextPara *pa = NULL, *dup = NULL;
+    if (g_tom && SUCCEEDED(g_tom->lpVtbl->Range(g_tom, 0, 0, &r)) && r) {
+        r->lpVtbl->Expand(r, tomStory, NULL);
+        if (SUCCEEDED(r->lpVtbl->GetPara(r, &pa)) && pa && SUCCEEDED(pa->lpVtbl->GetDuplicate(pa, &dup)) && dup) {
+            dup->lpVtbl->SetLineSpacing(dup, tomLineSpaceMultiple, 1.35f);
+            dup->lpVtbl->ClearAllTabs(dup);
+            for (int i = 0; i < MAX_TAB_STOPS; i++)
+                dup->lpVtbl->AddTab(dup, (float)((i + 1) * g_tab_twips) / 20.0f, tomAlignLeft, tomSpaces);
+            r->lpVtbl->SetPara(r, dup);
+        }
+    }
+    if (dup) dup->lpVtbl->Release(dup);
+    if (pa) pa->lpVtbl->Release(pa);
+    if (r) r->lpVtbl->Release(r);
+    fmt_end(g_edit, g_tom, modified);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Syntax coloring of the Edit view. The core's highlighter (md_highlight)  */
+/* reports styled byte ranges of the source; they are painted through the   */
+/* Text Object Model on the visible lines plus a margin, after a short      */
+/* pause in typing and whenever the view scrolls past the colored part.     */
+/* ------------------------------------------------------------------------ */
+
+#define TIMER_COLOR 9
+#define COLOR_DELAY 150
+#define COLOR_MARGIN 80 /* source lines colored above and below the visible ones */
+static int g_col_pending; /* TIMER_COLOR is set */
+static int g_ime;         /* an IME composition is open in the editor */
+static double g_col_ms;   /* duration of the last coloring pass (for testing) */
+
+static void color_schedule(int ms)
+{
+    if (!S.syntax_color || !g_main) return;
+    g_col_pending = 1;
+    SetTimer(g_main, TIMER_COLOR, (UINT)ms, NULL);
+}
+
+typedef struct hl_vec {
+    md_hl_span *v;
+    size_t n, cap;
+} hl_vec;
+
+static void hl_collect(void *user, const md_hl_span *sp)
+{
+    hl_vec *h = (hl_vec *)user;
+    if (h->n == h->cap) {
+        size_t cap = h->cap ? h->cap * 2 : 256;
+        md_hl_span *nv = (md_hl_span *)realloc(h->v, cap * sizeof *nv);
+        if (!nv) return;
+        h->v = nv;
+        h->cap = cap;
+    }
+    h->v[h->n++] = *sp;
+}
+
+enum { HC_HEADING, HC_MUTED, HC_CODE, HC_BLOCK, HC_LINK, HC_SPECIAL, HC_HTML, HC_COUNT };
+
+/* Colors of the syntax per theme: Light, Dark (navy), Night (black). */
+static COLORREF hl_color(int c)
+{
+    static const COLORREF light[HC_COUNT] = {RGB(5, 80, 174),   RGB(140, 149, 159), RGB(166, 61, 0),  RGB(75, 85, 99),
+                                             RGB(9, 105, 218),  RGB(130, 80, 223),  RGB(17, 99, 41)};
+    static const COLORREF dark[HC_COUNT] = {RGB(121, 184, 255), RGB(110, 122, 140), RGB(255, 171, 112), RGB(165, 179, 198),
+                                            RGB(88, 166, 255),  RGB(210, 168, 255), RGB(126, 231, 135)};
+    static const COLORREF night[HC_COUNT] = {RGB(138, 180, 248), RGB(104, 104, 104), RGB(224, 160, 112), RGB(168, 168, 168),
+                                             RGB(110, 160, 240), RGB(195, 166, 255), RGB(143, 214, 148)};
+    return g_night ? night[c] : g_dark ? dark[c] : light[c];
+}
+
+/* Applies the look of one span on top of what is already there (spans
+ * nest: emphasis inside a heading keeps the heading's color). */
+static void hl_style(ITextFont *f, int kind)
+{
+    int color = -1;
+    switch (kind) {
+    case MD_HL_HEADING_MARK:
+        color = HC_MUTED;
+        f->lpVtbl->SetBold(f, tomTrue);
+        break;
+    case MD_HL_HEADING:
+        color = HC_HEADING;
+        f->lpVtbl->SetBold(f, tomTrue);
+        break;
+    case MD_HL_EMPH: f->lpVtbl->SetItalic(f, tomTrue); break;
+    case MD_HL_STRONG: f->lpVtbl->SetBold(f, tomTrue); break;
+    case MD_HL_STRIKE: f->lpVtbl->SetStrikeThrough(f, tomTrue); break;
+    case MD_HL_CODE: color = HC_CODE; break;
+    case MD_HL_CODE_BLOCK: color = HC_BLOCK; break;
+    case MD_HL_LINK_TEXT: color = HC_LINK; break;
+    case MD_HL_IMAGE:
+    case MD_HL_FOOTNOTE_REF:
+    case MD_HL_FOOTNOTE_DEF: color = HC_SPECIAL; break;
+    case MD_HL_FRONT_MATTER_KEY: color = HC_HEADING; break;
+    case MD_HL_HTML: color = HC_HTML; break;
+    case MD_HL_SETEXT:
+    case MD_HL_FENCE:
+    case MD_HL_QUOTE_MARK:
+    case MD_HL_LIST_MARK:
+    case MD_HL_TASK:
+    case MD_HL_LINK_URL:
+    case MD_HL_FRONT_MATTER:
+    case MD_HL_RULE:
+    case MD_HL_TABLE_PIPE:
+    case MD_HL_ESCAPE: color = HC_MUTED; break;
+    default: break;
+    }
+    if (color >= 0) f->lpVtbl->SetForeColor(f, (long)hl_color(color));
+}
+
+/* Plain look (text color, no bold, italic or strikethrough) for [a, b). */
+static void hl_plain(ITextRange *r, LONG a, LONG b)
+{
+    ITextFont *f = NULL;
+    r->lpVtbl->SetRange(r, a, b);
+    if (SUCCEEDED(r->lpVtbl->GetFont(r, &f)) && f) {
+        f->lpVtbl->SetForeColor(f, (long)P.doc_fg);
+        f->lpVtbl->SetBold(f, tomFalse);
+        f->lpVtbl->SetItalic(f, tomFalse);
+        f->lpVtbl->SetStrikeThrough(f, tomFalse);
+        f->lpVtbl->Release(f);
+    }
+}
+
+/* Colors the visible part of the active editor (with a margin of lines). */
+static void color_visible(void)
+{
+    g_col_pending = 0;
+    KillTimer(g_main, TIMER_COLOR);
+    if (!S.syntax_color || !g_edit || !g_tom || is_read() || !IsWindowVisible(g_edit)) return;
+    if (g_ime) { /* never under an open composition: later */
+        color_schedule(300);
+        return;
+    }
+    LARGE_INTEGER t0, t1, fq;
+    QueryPerformanceCounter(&t0);
+    RECT fr;
+    SendMessageW(g_edit, EM_GETRECT, 0, (LPARAM)&fr);
+    POINTL tl = {fr.left + 1, fr.top + 1}, br = {fr.right - 1, fr.bottom - 1};
+    LONG va = (LONG)SendMessageW(g_edit, EM_CHARFROMPOS, 0, (LPARAM)&tl);
+    LONG vb = (LONG)SendMessageW(g_edit, EM_CHARFROMPOS, 0, (LPARAM)&br);
+    int n = 0;
+    WCHAR *w = control_text(g_edit, &n);
+    if (!w) return;
+    if (va < 0) va = 0;
+    if (vb > n) vb = n;
+    int la = 0, lb = 0;
+    for (int i = 0; i < n && i < vb; i++)
+        if (w[i] == '\r') {
+            w[i] = '\n';
+            if (i < va) la++;
+            lb++;
+        }
+    for (int i = vb; i < n; i++)
+        if (w[i] == '\r') w[i] = '\n';
+    int l0 = la - COLOR_MARGIN, l1 = lb + COLOR_MARGIN; /* lines l0 .. l1 */
+    if (l0 < 0) l0 = 0;
+    int ulen = 0;
+    char *u = util_wide_to_utf8(w, n, &ulen);
+    free(w);
+    if (!u) return;
+    /* byte and character offsets of the start of line l0 and the end of l1 */
+    size_t b0 = 0, b1 = (size_t)ulen;
+    LONG c0 = 0, c1 = 0, cp = 0;
+    int line = 0, found = l0 == 0;
+    for (size_t i = 0;; i++) {
+        if (i == (size_t)ulen || u[i] == '\n') {
+            if (line == l1 || i == (size_t)ulen) {
+                b1 = i;
+                c1 = cp;
+                break;
+            }
+            line++;
+            cp++;
+            if (line == l0) {
+                b0 = i + 1;
+                c0 = cp;
+                found = 1;
+            }
+            continue;
+        }
+        unsigned char ch = (unsigned char)u[i];
+        if ((ch & 0xC0) != 0x80) cp += ch >= 0xF0 ? 2 : 1;
+    }
+    if (!found) { /* fewer lines than that: nothing to color */
+        free(u);
+        return;
+    }
+    /* character offset of every byte of the range */
+    LONG *map = (LONG *)malloc((b1 - b0 + 1) * sizeof *map);
+    hl_vec hv = {NULL, 0, 0};
+    if (map) {
+        LONG c = c0;
+        for (size_t i = b0; i <= b1; i++) {
+            map[i - b0] = c;
+            unsigned char ch = i < (size_t)ulen ? (unsigned char)u[i] : 0;
+            if (i < b1 && (ch & 0xC0) != 0x80) c += ch >= 0xF0 ? 2 : 1;
+        }
+        md_highlight_lines(u, (size_t)ulen, l0, l1 + 1, hl_collect, &hv);
+    }
+    free(u);
+    if (map) {
+        long frozen = 0;
+        POINT pos;
+        SendMessageW(g_edit, EM_GETSCROLLPOS, 0, (LPARAM)&pos);
+        g_tom->lpVtbl->Freeze(g_tom, &frozen);
+        BOOL modified = fmt_begin(g_edit, g_tom);
+        ITextRange *r = NULL;
+        if (SUCCEEDED(g_tom->lpVtbl->Range(g_tom, c0, c1, &r)) && r) {
+            hl_plain(r, c0, c1);
+            for (size_t i = 0; i < hv.n; i++) {
+                size_t s = hv.v[i].start, e = hv.v[i].start + hv.v[i].len;
+                if (e <= b0 || s >= b1) continue;
+                if (s < b0) s = b0;
+                if (e > b1) e = b1;
+                LONG cs = map[s - b0], ce = map[e - b0];
+                if (ce <= cs) continue;
+                ITextFont *f = NULL;
+                r->lpVtbl->SetRange(r, cs, ce);
+                if (SUCCEEDED(r->lpVtbl->GetFont(r, &f)) && f) {
+                    hl_style(f, hv.v[i].kind);
+                    f->lpVtbl->Release(f);
+                }
+            }
+            r->lpVtbl->Release(r);
+        }
+        fmt_end(g_edit, g_tom, modified);
+        g_tom->lpVtbl->Unfreeze(g_tom, &frozen);
+        SendMessageW(g_edit, EM_SETSCROLLPOS, 0, (LPARAM)&pos);
+        g_col_edit = g_edit;
+        g_col_a = c0;
+        g_col_b = c1;
+    }
+    free(map);
+    free(hv.v);
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fq);
+    g_col_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    /* readable from outside (tests measure the cost on large files) */
+    SetPropW(g_main, L"Domdly.ColorMicros", (HANDLE)(INT_PTR)(g_col_ms * 1000.0));
+}
+
+/* After a paint: when the visible lines are not (all) colored, color them. */
+static void color_check(HWND h)
+{
+    if (!S.syntax_color || h != g_edit || g_col_pending || is_read() || g_coloring) return;
+    if (g_col_edit == g_edit) {
+        RECT fr;
+        SendMessageW(h, EM_GETRECT, 0, (LPARAM)&fr);
+        POINTL tl = {fr.left + 1, fr.top + 1}, br = {fr.right - 1, fr.bottom - 1};
+        LONG va = (LONG)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&tl);
+        LONG vb = (LONG)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&br);
+        if (va >= g_col_a && vb <= g_col_b) return;
+    }
+    color_schedule(10);
+}
+
+/* Syntax coloring turned off: every color goes. */
+static void color_clear(void)
+{
+    g_col_edit = NULL;
+    for (int i = 0; i < g_ntabs; i++) {
+        HWND e = i == g_cur ? g_edit : g_tabs[i].edit;
+        ITextDocument *tom = i == g_cur ? g_tom : g_tabs[i].tom;
+        if (!e || !tom) continue;
+        BOOL modified = fmt_begin(e, tom);
+        ITextRange *r = NULL;
+        if (SUCCEEDED(tom->lpVtbl->Range(tom, 0, 0, &r)) && r) {
+            r->lpVtbl->Expand(r, tomStory, NULL);
+            long a = 0, b = 0;
+            r->lpVtbl->GetStart(r, &a);
+            r->lpVtbl->GetEnd(r, &b);
+            hl_plain(r, a, b);
+            r->lpVtbl->Release(r);
+        }
+        fmt_end(e, tom, modified);
+    }
 }
 
 static void render_preview(void);
@@ -618,6 +931,7 @@ static void apply_theme(void)
     SendMessageW(g_edit, EM_SETBKGNDCOLOR, 0, (LPARAM)P.doc_bg);
     SendMessageW(g_prev, EM_SETBKGNDCOLOR, 0, (LPARAM)P.doc_bg);
     apply_editor_format();
+    color_visible();
     tree_apply_theme();
     update_tooltips();
     InvalidateRect(g_main, NULL, FALSE);
@@ -1689,12 +2003,16 @@ done:
 
 /* What each block marker stands for, so the Read view can be edited like a
  * document and the changes written back as Markdown. */
-enum { BK_NONE, BK_PARA, BK_HEADING, BK_ITEM, BK_ROW, BK_CODE, BK_VERBATIM };
+/* BK_META: front matter (the properties box) and footnote definitions (the
+ * notes at the end): not edited as formatted text, a click opens their
+ * Markdown source. */
+enum { BK_NONE, BK_PARA, BK_HEADING, BK_ITEM, BK_ROW, BK_CODE, BK_VERBATIM, BK_META };
 typedef struct blk {
     int kind, editable;
     int line, end;   /* source lines of the block's own text */
     int cline, cend; /* code blocks: the content lines (without fences) */
     int level, setext, task;
+    int note;        /* a footnote definition: its marker is in the notes after the body */
     char pfx[128];   /* first line prefix, the block's own syntax included */
     char cpfx[128];  /* container prefix only ("> ", list indentation) */
     char cont[128];  /* prefix of continuation lines */
@@ -1834,8 +2152,10 @@ static void block_node_cb(void *user, const md_node *n)
         if (n->first && n->first->type == MD_PARAGRAPH && n->first->line == n->line) {
             inl = n->first;
             b->end = n->first->end_line;
-        } else if (n->first) {
+        } else if (n->first && n->first->line == n->line) {
             b->editable = 0; /* an item that starts with a code block or a list */
+        } else if (n->first) {
+            b->end = n->line; /* an empty first line ("- " above a nested list, after Enter, say) */
         } else {
             b->end = n->line;
         }
@@ -1845,6 +2165,13 @@ static void block_node_cb(void *user, const md_node *n)
     case MD_HTML_BLOCK:
         b->kind = BK_VERBATIM;
         b->editable = 0; /* shown formatted: edited as Markdown source */
+        break;
+    case MD_FRONT_MATTER:
+    case MD_FOOTNOTE_DEF:
+        b->kind = BK_META;
+        b->note = n->type == MD_FOOTNOTE_DEF;
+        b->editable = 0;
+        inl = NULL;
         break;
     default: b->editable = 0; break;
     }
@@ -2116,6 +2443,17 @@ static int line_blank(const char *t, size_t n, int line)
     if (line > 0 && i >= n) return 1;
     for (; i < n && t[i] != '\n'; i++)
         if (t[i] != ' ' && t[i] != '\t' && t[i] != '\r') return 0;
+    return 1;
+}
+
+/* A line with nothing but quote markers and blanks: it separates blocks. */
+static int line_blank_quoted(const char *t, size_t n, int line)
+{
+    if (line < 0) return 1;
+    size_t i = line_offset(t, n, line);
+    if (line > 0 && i >= n) return 1;
+    for (; i < n && t[i] != '\n'; i++)
+        if (t[i] != ' ' && t[i] != '\t' && t[i] != '\r' && t[i] != '>') return 0;
     return 1;
 }
 
@@ -2741,12 +3079,25 @@ static void put_rstrip(mdbuf *o, const char *s)
     mdbuf_put(o, s, n);
 }
 
-/* The prefix for a new list item after block k ("[x]" becomes "[ ]"). */
+/* The prefix for a new list item after block k ("[x]" becomes "[ ]", the
+ * number of an ordered item goes up by one). */
 static void next_item_prefix(int k, mdbuf *o)
 {
     const char *p = g_blk[k].pfx;
+    size_t own = strlen(g_blk[k].cpfx), num = (size_t)-1;
+    if (strncmp(p, g_blk[k].cpfx, own) != 0) own = 0;
+    for (size_t i = own; p[i] == ' '; i++) num = i + 1;
+    if (num == (size_t)-1) num = own;
+    size_t ne = num;
+    while (p[ne] >= '0' && p[ne] <= '9') ne++;
+    if (ne == num || ne - num > 9 || (p[ne] != '.' && p[ne] != ')')) num = ne = (size_t)-1;
     for (size_t i = 0; p[i]; i++) {
-        if (p[i] == '[' && (p[i + 1] == 'x' || p[i + 1] == 'X') && p[i + 2] == ']') {
+        if (i == num) { /* the number of an ordered item */
+            char buf[16];
+            snprintf(buf, sizeof buf, "%ld", strtol(p + num, NULL, 10) + 1);
+            mdbuf_puts(o, buf);
+            i = ne - 1;
+        } else if (p[i] == '[' && (p[i + 1] == 'x' || p[i + 1] == 'X') && p[i + 2] == ']') {
             mdbuf_puts(o, "[ ]");
             i += 2;
         } else {
@@ -2870,6 +3221,44 @@ static void splice_source(int l1, int l2, const char *utf8)
     for (int k = 0; k < g_mcount; k++) {
         blk *B = &g_blk[k];
         if (B->line > after) {
+            B->line += delta;
+            B->end += delta;
+            B->cline += delta;
+            B->cend += delta;
+            g_mline[k] += delta;
+        }
+    }
+    update_title();
+    SetTimer(g_main, TIMER_WORDS, 400, NULL);
+}
+
+/* Removes source lines l1..l2 completely (splice_source() with "" would leave
+ * one empty line behind) and moves the blocks that follow. */
+static void delete_source_lines(int l1, int l2)
+{
+    int lines = editor_line_count();
+    if (l2 >= lines) l2 = lines - 1;
+    if (l1 < 0 || l2 < l1) return;
+    LONG es, ee;
+    if (l2 + 1 < lines) {
+        es = para_start_of_line(l1);
+        ee = para_start_of_line(l2 + 1);
+    } else if (l1 > 0) { /* the last lines: with the line break in front of them */
+        para_at(para_start_of_line(l1 - 1), NULL, &es, NULL);
+        para_at(para_start_of_line(l2), NULL, &ee, NULL);
+    } else {
+        splice_source(l1, l2, "");
+        return;
+    }
+    if (ee < es) ee = es;
+    g_syncing = 1;
+    set_sel(g_edit, es, ee);
+    SendMessageW(g_edit, EM_REPLACESEL, TRUE, (LPARAM)L"");
+    g_syncing = 0;
+    int delta = -(l2 - l1 + 1);
+    for (int k = 0; k < g_mcount; k++) {
+        blk *B = &g_blk[k];
+        if (B->line > l2) {
             B->line += delta;
             B->end += delta;
             B->cline += delta;
@@ -3288,6 +3677,17 @@ static void op_pending_type(const char *utf8_md, int is_markdown)
         caret = w ? (long)wcslen(w) : 0;
         free(w);
     }
+    /* the block that follows needs a separating line too (a list right after
+       the new paragraph would continue it otherwise) */
+    {
+        int len = 0, lines = editor_line_count();
+        char *t = editor_utf8(&len);
+        if (t && B->end + 1 < lines && !line_blank_quoted(t, (size_t)len, B->end + 1)) {
+            mdbuf_putc(&o, '\n');
+            put_rstrip(&o, B->cpfx);
+        }
+        free(t);
+    }
     int line = B->end + 2;
     splice_source(B->end + 1, B->end, o.data ? o.data : "");
     mdbuf_free(&o);
@@ -3447,8 +3847,19 @@ static int gap_build(gap_map *m)
     if (!text) return 0;
     md_node *doc = md_parse(text, (size_t)len);
     int lines = md_line_count(text, (size_t)len);
+    /* top-level footnote definitions are not shown where they stand (they are
+       in the notes at the end), so they are no blocks to put gaps around */
     int n = 0;
-    for (const md_node *c = doc->first; c; c = c->next) n++;
+    for (const md_node *c = doc->first; c; c = c->next) n += c->type != MD_FOOTNOTE_DEF;
+    /* the notes come after every block of the body; their markers belong to
+       no top-level block (a note defined in a quote is not part of the quote
+       here) and the scan for gaps stops in front of them */
+    int notes = g_mcount;
+    for (int k = 0; k < g_mcount; k++)
+        if (g_blk[k].note) {
+            notes = k;
+            break;
+        }
     int *nl = (int *)calloc((size_t)n + 1, sizeof(int));
     int *ne = (int *)calloc((size_t)n + 1, sizeof(int));
     int *first_k = (int *)calloc((size_t)n + 1, sizeof(int));
@@ -3460,25 +3871,33 @@ static int gap_build(gap_map *m)
     int ok = n > 0 && nl && ne && first_k && last_k && m->node_of && t && u;
     if (ok) {
         int i = 0;
-        for (const md_node *c = doc->first; c; c = c->next, i++) {
+        for (const md_node *c = doc->first; c; c = c->next) {
+            if (c->type == MD_FOOTNOTE_DEF) continue;
             nl[i] = c->line;
             int cl = (c->next ? c->next->line : lines) - 1;
             while (cl > c->line && line_blank(text, (size_t)len, cl)) cl--;
             ne[i] = cl;
             first_k[i] = last_k[i] = -1;
+            i++;
         }
         m->nodes = n;
-        for (int k = 0, x = 0; k < g_mcount; k++) {
+        for (int k = 0, x = 0; k < notes; k++) {
             if (x > 0 && nl[x] > g_mline[k]) x = 0;
             while (x + 1 < n && nl[x + 1] <= g_mline[k]) x++;
             m->node_of[k] = x;
             if (first_k[x] < 0) first_k[x] = k;
             last_k[x] = k;
         }
+        for (int k = notes; k < g_mcount; k++) m->node_of[k] = -1;
         tn = (LONG)wcslen(t);
+        LONG tend = tn; /* where the body ends: the notes are no place for gaps */
+        if (notes < g_mcount) {
+            tend = g_mcp[notes] < tn ? g_mcp[notes] : tn;
+            while (tend > 0 && t[tend - 1] != '\r') tend--;
+        }
         int nu = 0, cur = -1, prev_k = -1, next_marker = 0;
         LONG p = 0;
-        while (p < tn) {
+        while (p < tend) {
             LONG s = p;
             int row = 0;
             if (t[p] == 0xFFF9) { /* a table row: up to its end mark and paragraph */
@@ -3527,7 +3946,18 @@ static int gap_build(gap_map *m)
             cur = node;
             if (last >= 0) prev_k = last;
         }
-        gap_close_run(m, cur, n, u, nu, tn, prev_k, -1, t, tn, ne, first_k, last_k);
+        if (tend < tn) { /* the empty paragraphs and the rule above the notes are not offered */
+            if (nu) tend = u[0].s;
+            nu = 0;
+        }
+        gap_close_run(m, cur, n, u, nu, tend, prev_k, -1, t, tn, ne, first_k, last_k);
+        /* nothing may go in front of front matter: it must stay the first line */
+        if (doc->first && doc->first->type == MD_FRONT_MATTER)
+            for (int g = 0; g < m->ng; g++)
+                if (m->g[g].after < 0) {
+                    m->g[g].after = -2;
+                    m->g[g].ok = 0;
+                }
     }
     free(u);
     free(t);
@@ -3637,6 +4067,18 @@ static void gap_resolve_ex(int dir, int may_open)
                 g_gap_busy = 0;
             }
         }
+    } else {
+        /* between the notes after the body (or above them): on to the text
+           of the nearest note in the direction of travel */
+        int k = marker_for_cp(cp);
+        if (dir > 0 && k + 1 < g_mcount) k++;
+        LONG a, b;
+        if (k >= 0 && blk_range(k, &a, &b)) {
+            LONG to = dir > 0 ? a : b;
+            g_gap_busy = 1;
+            set_sel(g_prev, to, to);
+            g_gap_busy = 0;
+        }
     }
     gap_free(&m);
 }
@@ -3678,7 +4120,7 @@ static int gap_cross(LONG from, int dir)
     gap_map m;
     if (!gap_build(&m)) return 0;
     int xa = m.node_of[ka], xb = m.node_of[kb], done = 0;
-    if (xa != xb && (dir > 0) == (xb > xa)) {
+    if (xa >= 0 && xb >= 0 && xa != xb && (dir > 0) == (xb > xa)) {
         int lo = xa < xb ? xa : xb, hi = xa < xb ? xb : xa, pick = -1;
         for (int i = 0; i < m.ng; i++)
             if (m.g[i].ok && m.g[i].after >= lo && m.g[i].after < hi && (dir < 0 || pick < 0)) pick = i;
@@ -3703,7 +4145,7 @@ static int gap_edge(int dir, int force)
     gap_map m;
     if (!gap_build(&m)) return 0;
     int x = m.node_of[k], want = dir > 0 ? x : x - 1, done = 0;
-    for (int i = 0; i < m.ng; i++)
+    for (int i = 0; i < m.ng && x >= 0; i++)
         if (m.g[i].after == want && (m.g[i].ok || force)) {
             gap_open(&m.g[i]);
             done = 1;
@@ -3740,6 +4182,61 @@ static void op_replace_all(const char *md, int is_markdown)
     if (md && *md) op_pending_type(md, is_markdown);
 }
 
+/* Whether [a, b) of block k holds no text: only the padding around a code
+ * span, say, which the caret can sit in front of at the end of a block. */
+static int inline_empty(int k, LONG a, LONG b)
+{
+    if (b <= a) return 1;
+    mdbuf o;
+    mdbuf_init(&o);
+    blk_inline(k, a, b, 1, &o);
+    int empty = 1;
+    for (size_t i = 0; i < o.len && empty; i++) empty = o.data[i] == ' ' || o.data[i] == '\t';
+    mdbuf_free(&o);
+    return empty;
+}
+
+/* A new, still empty paragraph behind block k, whose text ends at b, with the
+ * caret in it; it becomes a block once something is typed. */
+static void make_pend(int k, LONG b)
+{
+    set_sel(g_prev, b, b);
+    g_making_pend = 1; /* behind the last block the caret must not be pulled back */
+    native_replace(L"\r", -1);
+    set_body_format();
+    g_making_pend = 0;
+    g_pend = k;
+    g_pend_cp = b + 1;
+}
+
+/* Enter at the start of a paragraph or heading: an empty paragraph above it.
+ * Markdown cannot keep an empty paragraph, so the caret goes into the new one
+ * and it becomes a block once something is typed (splitting at offset 0
+ * would only add blank source lines, or leave an empty "#" heading behind).
+ * Returns 0 when there is no such place (the block is then split). */
+static int enter_above(int k)
+{
+    gap_map m;
+    if (!gap_build(&m)) return 0;
+    int x = m.node_of[k];
+    int first = x >= 0 && (k == 0 || m.node_of[k - 1] != x || g_blk[k - 1].note);
+    int after = -1;
+    for (int i = 0; i < m.ng && first; i++)
+        if (m.g[i].after == x - 1) after = i;
+    if (after >= 0) gap_open(&m.g[after]); /* the first block of a top-level block: the gap in front of it */
+    gap_free(&m);
+    if (after >= 0) return 1;
+    if (first) return 0;
+    /* a later block inside a quote or list item: behind the block before it */
+    int j = k - 1;
+    LONG pa, pb;
+    if (!is_textual(j) || g_blk[j].kind == BK_ITEM || strcmp(g_blk[j].cpfx, g_blk[k].cpfx) != 0 ||
+        g_blk[j].end + 1 >= g_blk[k].line || !blk_range(j, &pa, &pb))
+        return 0;
+    make_pend(j, pb);
+    return 1;
+}
+
 static void wys_enter(void)
 {
     if (all_selected()) {
@@ -3770,20 +4267,12 @@ static void wys_enter(void)
         blk_range(k, &a, &b);
         if (a == b) { /* Enter on an empty item ends the list: a normal paragraph follows */
             int line = g_blk[k].line, prev = k > 0 ? g_blk[k - 1].line : -1;
-            splice_source(g_blk[k].line, g_blk[k].end, "");
+            delete_source_lines(g_blk[k].line, g_blk[k].end);
             wys_render_at(prev >= 0 ? prev : line, 1L << 30);
             CHARRANGE cr = get_sel(g_prev);
             int pk = marker_for_cp(cr.cpMin);
             LONG pa, pb;
-            if (prev >= 0 && pk >= 0 && blk_range(pk, &pa, &pb) && is_textual(pk)) {
-                set_sel(g_prev, pb, pb);
-                g_making_pend = 1;
-                native_replace(L"\r", -1);
-                set_body_format();
-                g_making_pend = 0;
-                g_pend = pk;
-                g_pend_cp = pb + 1;
-            }
+            if (prev >= 0 && pk >= 0 && blk_range(pk, &pa, &pb) && is_textual(pk)) make_pend(pk, pb);
         } else {
             op_split(k, a, sa, b);
         }
@@ -3791,19 +4280,42 @@ static void wys_enter(void)
     default:
         wys_flush();
         blk_range(k, &a, &b);
-        if (sa >= b) { /* at the end: a new paragraph that exists once something is typed */
-            set_sel(g_prev, b, b);
-            g_making_pend = 1; /* behind the last block the caret must not be pulled back */
-            native_replace(L"\r", -1);
-            set_body_format();
-            g_making_pend = 0;
-            g_pend = k;
-            g_pend_cp = b + 1;
-        } else {
+        if (sa >= b || inline_empty(k, sa, b)) { /* at the end: a new paragraph that exists once something is typed */
+            make_pend(k, b);
+        } else if ((sa > a && !inline_empty(k, a, sa)) || !enter_above(k)) {
             op_split(k, a, sa, b);
         }
         break;
     }
+}
+
+/* Shift+Enter: a line break inside the paragraph or list item (a hard break
+ * in the source), as in a word processor. A heading or table cell has no
+ * line breaks; a code block gets a new line. */
+static void wys_line_break(void)
+{
+    if (all_selected()) {
+        wys_enter();
+        return;
+    }
+    LONG sa, sb;
+    int k2, k = edit_target(&sa, &sb, &k2);
+    if (g_pend != -1 && sa == sb && sa == g_pend_cp) return;
+    if (k < 0) return;
+    int kind = g_blk[k].kind;
+    if (kind == BK_CODE || kind == BK_VERBATIM) {
+        if (k2 == k) native_replace(L"\r", k);
+        return;
+    }
+    if (kind != BK_PARA && kind != BK_ITEM) return;
+    if (k2 != k) { /* a selection over several blocks goes first */
+        if (k2 < 0 || !op_replace(k, sa, k2, sb, "", 0)) return;
+        k = edit_target(&sa, &sb, &k2);
+        if (k < 0) return;
+    }
+    /* RichEdit makes Shift+Enter a soft line break (VT) itself; a VT given to
+       EM_REPLACESEL would become a paragraph mark */
+    native_edit(g_prev, WM_KEYDOWN, VK_RETURN, 1, k);
 }
 
 /* Backspace / Delete. Returns 1 when handled here (or refused). */
@@ -3899,6 +4411,7 @@ static void wys_paste_md(char *md);
 /* Pasted text is read as Markdown, so pasting "**x**" gives bold x. */
 static void wys_paste(void)
 {
+    if (paste_image()) return;      /* a picture, or picture files copied in Explorer */
     if (paste_html_read()) return; /* HTML from a web page or a word processor */
     char *md = clipboard_utf8();
     if (md) wys_paste_md(md);
@@ -4150,6 +4663,7 @@ static void switch_to_edit(int at_point, int px, int py)
         layout();
         set_sel(g_edit, src_caret, src_caret);
         scroll_so_char_at(g_edit, src_caret, py);
+        color_visible();
         SetFocus(g_edit);
         update_status();
         settings_save(&S);
@@ -4174,6 +4688,7 @@ static void switch_to_edit(int at_point, int px, int py)
     LONG lcp = para_start_of_line(line);
     if (at_point) set_sel(g_edit, lcp, lcp);
     scroll_so_char_at(g_edit, lcp, y);
+    color_visible();
     SetFocus(g_edit);
     update_status();
     settings_save(&S);
@@ -4224,8 +4739,11 @@ static void after_load(void)
         POINT zero = {0, 0};
         SendMessageW(g_prev, EM_SETSCROLLPOS, 0, (LPARAM)&zero);
     }
+    color_visible();
     update_status();
 }
+
+static int file_stat(const WCHAR *path, unsigned long long *time, unsigned long long *size);
 
 static int open_file(const WCHAR *path)
 {
@@ -4233,6 +4751,9 @@ static int open_file(const WCHAR *path)
     if (!GetFullPathNameW(path, DOMDLY_PATH_MAX, full, NULL)) wcsncpy(full, path, DOMDLY_PATH_MAX - 1);
     char *data;
     size_t len;
+    /* looked at before reading: a change in between is then noticed later */
+    unsigned long long st_time = 0, st_size = 0;
+    int st_ok = file_stat(full, &st_time, &st_size) == 1;
     if (!util_read_file(full, &data, &len)) {
         WCHAR msg[DOMDLY_PATH_MAX + 64];
         swprintf(msg, DOMDLY_PATH_MAX + 64, L"Could not open\n%s", full);
@@ -4242,6 +4763,7 @@ static int open_file(const WCHAR *path)
     }
     text_encoding enc;
     int crlf;
+    unsigned long long st_hash = fnv64(data, len);
     WCHAR *text = util_decode_text(data, len, &enc, &crlf);
     free(data);
     if (!text) return 0;
@@ -4262,6 +4784,13 @@ static int open_file(const WCHAR *path)
     g_crlf = crlf;
     editor_set_text(text);
     free(text);
+    doc_tab *t = &g_tabs[g_cur];
+    t->st_valid = st_ok;
+    t->st_time = st_time;
+    t->st_size = st_size;
+    t->st_hash = st_hash;
+    t->ext_state = EXT_NONE;
+    watch_sync();
     settings_add_recent(&S, full);
     settings_save(&S);
     after_load();
@@ -4279,6 +4808,9 @@ static void reset_document(const char *utf8)
     g_crlf = 0;
     editor_set_text(text ? text : L"");
     free(text);
+    g_tabs[g_cur].st_valid = 0;
+    g_tabs[g_cur].ext_state = EXT_NONE;
+    watch_sync();
     after_load();
 }
 
@@ -4366,6 +4898,7 @@ static int print_document(HDC pdc, const WCHAR *output, const PRINTPAGERANGE *ra
     opt.mono_font = g_mono_family_a;
     opt.width_twips = (int)(page_w - 2 * margin);
     opt.image_placeholder = image_placeholder_cb;
+    opt.hide_front_matter = 1; /* metadata, like in the HTML export; footnotes do print */
     clear_pending_images();
     mdbuf rtf;
     mdbuf_init(&rtf);
@@ -4513,8 +5046,8 @@ static void cmd_print(void)
     if (pd.hDevNames) GlobalFree(pd.hDevNames);
 }
 
-static void export_html_to(const WCHAR *path);
-static int write_doc(HWND edit, const WCHAR *path, int crlf, text_encoding enc);
+static int export_html_to(const WCHAR *path);
+static int write_doc(HWND edit, const WCHAR *path, int crlf, text_encoding enc, unsigned long long *hash);
 static void rec_delete(int i);
 
 static int save_file(int save_as)
@@ -4545,8 +5078,10 @@ static int save_file(int save_as)
         if (!save_dialog(path, md_filter, L"md", L"Untitled.md")) return 0;
     } else {
         wcscpy(path, g_path);
+        if (!save_check_disk()) return 0; /* changed on disk meanwhile: the user chose */
     }
-    if (!write_doc(g_edit, path, g_crlf, g_enc)) {
+    unsigned long long hash = 0;
+    if (!write_doc(g_edit, path, g_crlf, g_enc, &hash)) {
         WCHAR msg[DOMDLY_PATH_MAX + 64];
         swprintf(msg, DOMDLY_PATH_MAX + 64, L"Could not save\n%s", path);
         MessageBoxW(g_main, msg, L"Domdly", MB_ICONERROR | MB_OK);
@@ -4558,6 +5093,9 @@ static int save_file(int save_as)
     if (g_enc != ENC_UTF8_BOM) g_enc = ENC_UTF8;
     SendMessageW(g_edit, EM_SETMODIFY, FALSE, 0);
     rec_delete(g_cur); /* saved: no recovery copy needed any more */
+    tab_store();
+    stamp_saved(g_cur, hash);
+    watch_sync();
     settings_add_recent(&S, path);
     settings_save(&S);
     update_title();
@@ -4572,7 +5110,18 @@ static int save_file(int save_as)
 
 /* Writes the text of an editor control to path with the document's line
  * endings and byte order mark. Returns 1 on success. */
-static int write_doc(HWND edit, const WCHAR *path, int crlf, text_encoding enc)
+static unsigned long long fnv64(const void *data, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    unsigned long long h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+static int write_doc(HWND edit, const WCHAR *path, int crlf, text_encoding enc, unsigned long long *hash)
 {
     int n = 0;
     WCHAR *w = control_text(edit, &n);
@@ -4614,6 +5163,7 @@ static int write_doc(HWND edit, const WCHAR *path, int crlf, text_encoding enc)
         }
     }
     int ok = util_write_file_atomic(path, data, dlen);
+    if (hash) *hash = fnv64(data, dlen);
     free(withbom);
     free(u);
     return ok;
@@ -4648,6 +5198,7 @@ static HWND create_editor(ITextDocument **tom)
     SetWindowPos(e, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SendMessageW(e, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
     SendMessageW(e, EM_SETUNDOLIMIT, 1000, 0);
+    olecb_attach_plain(e);
     SetWindowSubclass(e, edit_proc, 1, 0);
     take_over_drop(e);
     IUnknown *ole = NULL;
@@ -4718,6 +5269,7 @@ static void tab_activate(int i)
         render_preview();
         SendMessageW(g_prev, EM_SETSCROLLPOS, 0, (LPARAM)&t->read_scroll);
     }
+    if (!g_bulk_open) color_visible();
     update_word_count();
     update_title();
     update_status();
@@ -4728,6 +5280,7 @@ static void tab_activate(int i)
         outline_rebuild();
     }
     SetFocus(is_read() ? g_prev : g_edit);
+    if (t->ext_state == EXT_CHANGED) PostMessageW(g_main, WM_APP_EXTASK, 0, 0); /* changed on disk meanwhile */
 }
 
 /* Opens an empty tab and makes it active. */
@@ -4851,6 +5404,7 @@ static void tab_close(int i)
     if (tom) tom->lpVtbl->Release(tom);
     RevokeDragDrop(dead);
     DestroyWindow(dead);
+    watch_sync();
 }
 
 /* Opens Explorer on the folder of the open file with the file selected. */
@@ -4976,7 +5530,10 @@ static void rec_write(int i)
     char *p8 = util_wide_to_utf8(t->has_path ? t->path : L"", -1, NULL);
     mdbuf o;
     mdbuf_init(&o);
-    mdbuf_printf(&o, "Domdly recovery 1\npath: %s\ncrlf: %d\n\n", p8 ? p8 : "", t->crlf);
+    mdbuf_printf(&o, "Domdly recovery 1\npath: %s\ncrlf: %d\n", p8 ? p8 : "", t->crlf);
+    if (t->has_path && t->st_valid) /* the file the edits started from: a change on disk is still noticed */
+        mdbuf_printf(&o, "stamp: %llu %llu %llu\n", t->st_time, t->st_size, t->st_hash);
+    mdbuf_putc(&o, '\n');
     mdbuf_put(&o, u, (size_t)ul);
     WCHAR f[DOMDLY_PATH_MAX];
     rec_file(t->rec_id, f);
@@ -5013,7 +5570,7 @@ static void rec_remove_all(void)
 
 /* Opens one recovered document as an unsaved tab: in the tab that already
  * shows its file (restored with the last session), or in a new one. */
-static void rec_open_doc(const WCHAR *path, const char *text, int crlf)
+static void rec_open_doc(const WCHAR *path, const char *text, int crlf, const unsigned long long *stamp)
 {
     int at = path[0] ? tab_find(path) : -1;
     if (at >= 0) tab_activate(at);
@@ -5031,6 +5588,17 @@ static void rec_open_doc(const WCHAR *path, const char *text, int crlf)
     SendMessageW(g_edit, EM_SETMODIFY, TRUE, 0); /* still unsaved */
     tab_store();
     g_tabs[g_cur].rec_dirty = 1;
+    if (g_has_path) {
+        doc_tab *t = &g_tabs[g_cur];
+        t->ext_state = EXT_NONE;
+        t->st_valid = stamp != NULL;
+        if (stamp) {
+            t->st_time = stamp[0];
+            t->st_size = stamp[1];
+            t->st_hash = stamp[2];
+        }
+        watch_sync();
+    }
 }
 
 /* Reads one recovery file and opens it. Returns 1 when it held a document. */
@@ -5043,7 +5611,8 @@ static int rec_open_file(const WCHAR *file)
     static const char magic[] = "Domdly recovery 1\n";
     if (len >= sizeof magic - 1 && memcmp(data, magic, sizeof magic - 1) == 0) {
         char *p = data + sizeof magic - 1, *end = data + len, *path = "", *body = NULL;
-        int crlf = 0;
+        int crlf = 0, has_stamp = 0;
+        unsigned long long stamp[3] = {0, 0, 0};
         while (p < end) { /* "key: value" lines up to an empty line */
             char *nl = memchr(p, '\n', (size_t)(end - p));
             if (!nl) break;
@@ -5054,6 +5623,8 @@ static int rec_open_file(const WCHAR *file)
             }
             if (strncmp(p, "path: ", 6) == 0) path = p + 6;
             else if (strncmp(p, "crlf: ", 6) == 0) crlf = atoi(p + 6) != 0;
+            else if (strncmp(p, "stamp: ", 7) == 0)
+                has_stamp = sscanf(p + 7, "%llu %llu %llu", &stamp[0], &stamp[1], &stamp[2]) == 3;
             p = nl + 1;
         }
         if (body) {
@@ -5063,7 +5634,7 @@ static int rec_open_file(const WCHAR *file)
             if (text && wpath && wcslen(wpath) < DOMDLY_PATH_MAX) {
                 memcpy(text, body, bl);
                 text[bl] = 0;
-                rec_open_doc(wpath, text, crlf);
+                rec_open_doc(wpath, text, crlf, has_stamp ? stamp : NULL);
                 ok = 1;
             }
             free(text);
@@ -5143,17 +5714,575 @@ static int rec_restore(void)
     return count;
 }
 
+/* ------------------------------------------------------------------------ */
+/* Files changed elsewhere: by another program, or on another device and    */
+/* brought over by a sync tool such as Syncthing. Every tab remembers its   */
+/* file as it was last loaded or saved (time, size and a hash of the        */
+/* bytes). A worker thread watches the folders of the open files (change    */
+/* notifications where the file system sends them, plus a look every two    */
+/* seconds, which also covers network drives) and reports a file whose time */
+/* or size changed and then stayed the same for a moment (a sync tool is    */
+/* done writing; an atomic rename looks like any other change; a file gone  */
+/* twice in a row counts as deleted). The window then compares contents: a  */
+/* tab without unsaved changes is reloaded quietly, keeping the caret and   */
+/* scroll position (one undo step brings the old text back); a tab with     */
+/* unsaved changes asks when it is active. Save and Auto Save look again    */
+/* before they write, and Domdly's own saves update the stamp first.        */
+/* ------------------------------------------------------------------------ */
+
+typedef struct file_event {
+    unsigned id; /* the tab's rec_id */
+    int exists;
+    unsigned long long time, size;
+    WCHAR path[DOMDLY_PATH_MAX];
+} file_event;
+
+typedef struct watch_item {
+    unsigned id;
+    int exists; /* as last known: 1, 0 (deleted) or -1 (not known yet) */
+    unsigned long long time, size;
+    WCHAR path[DOMDLY_PATH_MAX];
+} watch_item;
+
+static CRITICAL_SECTION g_watch_cs;
+static watch_item *g_watch_list; /* what the window wants watched (under g_watch_cs) */
+static int g_watch_n;
+static volatile LONG g_watch_gen; /* bumped when the list changes */
+static volatile LONG g_watch_quit;
+static HANDLE g_watch_wake, g_watch_thread;
+static unsigned g_ext_retry_id;
+static int g_ext_asking;
+
+/* 1: the file exists (time and size set), 0: it does not, -1: no answer
+ * (a network drive that is away, access denied). */
+static int file_stat(const WCHAR *path, unsigned long long *time, unsigned long long *size)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &fa)) {
+        if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+        *time = ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+        *size = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        return 1;
+    }
+    DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? 0 : -1;
+}
+
+typedef struct watch_state {
+    watch_item it; /* as last reported (or as the window knows it) */
+    int pending;   /* a different state was seen once */
+    int p_exists;
+    unsigned long long p_time, p_size;
+} watch_state;
+
+static int same_state(int ex, unsigned long long t, unsigned long long s, int ex2, unsigned long long t2,
+                      unsigned long long s2)
+{
+    return ex == ex2 && (ex != 1 || (t == t2 && s == s2));
+}
+
+static DWORD WINAPI watch_thread(LPVOID arg)
+{
+    (void)arg;
+    watch_state *ws = NULL;
+    int nws = 0, quick = 0;
+    LONG gen = -1;
+    HANDLE h[MAXIMUM_WAIT_OBJECTS];
+    int nh = 0;
+    WCHAR(*dirs)[DOMDLY_PATH_MAX] = (WCHAR(*)[DOMDLY_PATH_MAX])malloc(MAXIMUM_WAIT_OBJECTS * sizeof *dirs);
+    if (!dirs) return 0;
+    while (!g_watch_quit) {
+        if (gen != g_watch_gen) {
+            /* the list changed: take it over, then watch its folders */
+            EnterCriticalSection(&g_watch_cs);
+            gen = g_watch_gen;
+            watch_state *nw = (watch_state *)calloc((size_t)g_watch_n + 1, sizeof *nw);
+            if (nw) {
+                for (int i = 0; i < g_watch_n; i++) nw[i].it = g_watch_list[i];
+                free(ws);
+                ws = nw;
+                nws = g_watch_n;
+            }
+            LeaveCriticalSection(&g_watch_cs);
+            for (int k = 1; k < nh; k++) FindCloseChangeNotification(h[k]);
+            nh = 0;
+            h[nh++] = g_watch_wake;
+            for (int i = 0; i < nws && nh < MAXIMUM_WAIT_OBJECTS; i++) {
+                WCHAR dir[DOMDLY_PATH_MAX];
+                util_path_dir(ws[i].it.path, dir, DOMDLY_PATH_MAX);
+                int seen = 0;
+                for (int k = 1; k < nh && !seen; k++) seen = _wcsicmp(dirs[k], dir) == 0;
+                if (seen || !dir[0]) continue;
+                HANDLE c = FindFirstChangeNotificationW(
+                    dir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+                if (c == INVALID_HANDLE_VALUE) continue; /* the regular look still sees it */
+                wcscpy(dirs[nh], dir);
+                h[nh++] = c;
+            }
+        }
+        DWORD r = WaitForMultipleObjects((DWORD)nh, h, FALSE, quick ? 500 : 2000);
+        if (g_watch_quit) break;
+        if (r > WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + (DWORD)nh) {
+            FindNextChangeNotification(h[r - WAIT_OBJECT_0]);
+            Sleep(150); /* let a burst of changes settle */
+        }
+        if (gen != g_watch_gen) continue;
+        quick = 0;
+        for (int i = 0; i < nws && !g_watch_quit; i++) {
+            watch_state *w = &ws[i];
+            unsigned long long t = 0, s = 0;
+            int ex = file_stat(w->it.path, &t, &s);
+            if (ex < 0) continue; /* no answer this time */
+            if (same_state(ex, t, s, w->it.exists, w->it.time, w->it.size)) {
+                w->pending = 0;
+                continue;
+            }
+            if (w->pending && same_state(ex, t, s, w->p_exists, w->p_time, w->p_size)) {
+                /* changed and settled: tell the window */
+                w->pending = 0;
+                w->it.exists = ex;
+                w->it.time = t;
+                w->it.size = s;
+                file_event *ev = (file_event *)calloc(1, sizeof *ev);
+                if (!ev) continue;
+                ev->id = w->it.id;
+                ev->exists = ex;
+                ev->time = t;
+                ev->size = s;
+                wcscpy(ev->path, w->it.path);
+                if (!PostMessageW(g_main, WM_APP_FILE, 0, (LPARAM)ev)) free(ev);
+            } else {
+                w->pending = 1;
+                w->p_exists = ex;
+                w->p_time = t;
+                w->p_size = s;
+                quick = 1; /* look again soon */
+            }
+        }
+    }
+    for (int k = 1; k < nh; k++) FindCloseChangeNotification(h[k]);
+    free(ws);
+    free(dirs);
+    return 0;
+}
+
+/* Hands the files of the open tabs to the watcher. */
+static void watch_sync(void)
+{
+    if (!g_watch_thread) return;
+    tab_store();
+    EnterCriticalSection(&g_watch_cs);
+    free(g_watch_list);
+    g_watch_list = (watch_item *)calloc((size_t)g_ntabs + 1, sizeof *g_watch_list);
+    g_watch_n = 0;
+    for (int i = 0; g_watch_list && i < g_ntabs; i++) {
+        const doc_tab *t = &g_tabs[i];
+        if (!t->has_path) continue;
+        watch_item *w = &g_watch_list[g_watch_n++];
+        w->id = t->rec_id;
+        wcscpy(w->path, t->path);
+        if (t->ext_state == EXT_DELETED) {
+            w->exists = 0;
+        } else if (t->ext_state == EXT_CHANGED) { /* already reported */
+            w->exists = 1;
+            w->time = t->ext_time;
+            w->size = t->ext_size;
+        } else if (t->st_valid) {
+            w->exists = 1;
+            w->time = t->st_time;
+            w->size = t->st_size;
+        } else {
+            w->exists = -1;
+        }
+    }
+    InterlockedIncrement(&g_watch_gen);
+    LeaveCriticalSection(&g_watch_cs);
+    SetEvent(g_watch_wake);
+}
+
+/* Looks at every file now (the window was activated, say). */
+static void watch_poke(void)
+{
+    if (g_watch_wake) SetEvent(g_watch_wake);
+}
+
+static void watch_start(void)
+{
+    if (g_watch_thread || g_rec_off) return;
+    InitializeCriticalSection(&g_watch_cs);
+    g_watch_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_watch_wake) return;
+    g_watch_thread = CreateThread(NULL, 0, watch_thread, NULL, 0, NULL);
+    watch_sync();
+}
+
+static void watch_stop(void)
+{
+    if (!g_watch_thread) return;
+    g_watch_quit = 1;
+    SetEvent(g_watch_wake);
+    /* a look at a network drive that went away can hang: do not wait forever */
+    WaitForSingleObject(g_watch_thread, 1500);
+    CloseHandle(g_watch_thread);
+    g_watch_thread = NULL;
+}
+
+static int tab_by_id(unsigned id)
+{
+    for (int i = 0; i < g_ntabs; i++)
+        if (g_tabs[i].rec_id == id) return i;
+    return -1;
+}
+
+static HWND tab_edit(int i) { return i == g_cur ? g_edit : g_tabs[i].edit; }
+
+/* After Domdly wrote tab i's file: that is now the version on disk. */
+static void stamp_saved(int i, unsigned long long hash)
+{
+    doc_tab *t = &g_tabs[i];
+    unsigned long long tm = 0, sz = 0;
+    t->st_valid = file_stat(t->path, &tm, &sz) == 1;
+    t->st_time = tm;
+    t->st_size = sz;
+    t->st_hash = hash;
+    t->ext_state = EXT_NONE;
+}
+
+/* Whether tab i's file on disk now holds something else than what was last
+ * loaded or saved (a file that was only touched, or is gone, does not). */
+static int disk_differs(int i)
+{
+    doc_tab *t = &g_tabs[i];
+    unsigned long long tm = 0, sz = 0;
+    if (!t->has_path || !t->st_valid || file_stat(t->path, &tm, &sz) != 1) return 0;
+    if (tm == t->st_time && sz == t->st_size) return 0;
+    char *data = NULL;
+    size_t len = 0;
+    if (!util_read_file(t->path, &data, &len)) return 0;
+    unsigned long long h = fnv64(data, len);
+    free(data);
+    if (h == t->st_hash) { /* touched only (by a sync tool, say) */
+        t->st_time = tm;
+        t->st_size = sz;
+        return 0;
+    }
+    if (t->ext_state == EXT_NONE) {
+        t->ext_state = EXT_CHANGED;
+        t->ext_time = tm;
+        t->ext_size = sz;
+        t->ext_hash = h;
+    }
+    return 1;
+}
+
+/* Text with CRLF or LF line breaks as RichEdit holds it (CR only). */
+static WCHAR *to_cr(const WCHAR *s, int *out_len)
+{
+    size_t n = wcslen(s), k = 0;
+    WCHAR *o = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!o) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\r' && s[i + 1] == '\n') continue;
+        o[k++] = s[i] == '\n' ? '\r' : s[i];
+    }
+    o[k] = 0;
+    if (out_len) *out_len = (int)k;
+    return o;
+}
+
+/* Replaces the text of tab i with text from disk (any line breaks). Only
+ * the part that differs is replaced, as one undoable step, so the caret,
+ * the selection and the scroll position stay where they were. */
+static void reload_tab(int i, const WCHAR *text, text_encoding enc, int crlf, unsigned long long tm,
+                       unsigned long long sz, unsigned long long hash)
+{
+    doc_tab *t = &g_tabs[i];
+    HWND e = tab_edit(i);
+    if (i == g_cur) {
+        /* a Read view edit that has not reached the source yet is dropped:
+           the file on disk wins */
+        if (g_raw_line >= 0) raw_reset();
+        g_wys_dirty = -1;
+        KillTimer(g_main, TIMER_SYNC);
+        g_pend = -1;
+    }
+    int m = 0, n = 0;
+    WCHAR *nw = to_cr(text, &m);
+    WCHAR *old = control_text(e, &n);
+    if (nw && old) {
+        int p = 0, sfx = 0;
+        while (p < n && p < m && old[p] == nw[p]) p++;
+        while (sfx < n - p && sfx < m - p && old[n - 1 - sfx] == nw[m - 1 - sfx]) sfx++;
+        if (p < n || p < m) {
+            CHARRANGE cr = get_sel(e);
+            POINT pos;
+            SendMessageW(e, EM_GETSCROLLPOS, 0, (LPARAM)&pos);
+            int frozen = freeze(e);
+            WCHAR *mid = (WCHAR *)malloc(((size_t)(m - p - sfx) + 1) * sizeof(WCHAR));
+            if (mid) {
+                memcpy(mid, nw + p, (size_t)(m - p - sfx) * sizeof(WCHAR));
+                mid[m - p - sfx] = 0;
+                set_sel(e, p, n - sfx);
+                SendMessageW(e, EM_REPLACESEL, TRUE, (LPARAM)mid);
+                free(mid);
+            }
+            LONG oe = n - sfx, ne = m - sfx; /* end of the replaced part, before and after */
+            LONG a = cr.cpMin <= p ? cr.cpMin : cr.cpMin >= oe ? cr.cpMin + ne - oe : ne;
+            LONG b = cr.cpMax <= p ? cr.cpMax : cr.cpMax >= oe ? cr.cpMax + ne - oe : ne;
+            set_sel(e, a, b);
+            SendMessageW(e, EM_SETSCROLLPOS, 0, (LPARAM)&pos);
+            thaw(e, frozen);
+        }
+    }
+    free(nw);
+    free(old);
+    SendMessageW(e, EM_SETMODIFY, FALSE, 0);
+    t->enc = enc;
+    t->crlf = crlf;
+    if (i == g_cur) {
+        g_enc = enc;
+        g_crlf = crlf;
+    }
+    t->st_valid = 1;
+    t->st_time = tm;
+    t->st_size = sz;
+    t->st_hash = hash;
+    t->ext_state = EXT_NONE;
+    rec_delete(i);
+    if (i == g_cur) {
+        g_preview_dirty = 1;
+        if (is_read()) render_preview();
+        update_word_count();
+        outline_changed();
+        update_status();
+    }
+    update_title();
+    invalidate_chrome();
+}
+
+/* Reloads tab i from its file now. Returns 1 when it did. */
+static int reload_from_disk(int i)
+{
+    doc_tab *t = &g_tabs[i];
+    unsigned long long tm = 0, sz = 0;
+    char *data = NULL;
+    size_t len = 0;
+    if (file_stat(t->path, &tm, &sz) != 1 || !util_read_file(t->path, &data, &len)) {
+        WCHAR msg[DOMDLY_PATH_MAX + 64];
+        swprintf(msg, DOMDLY_PATH_MAX + 64, L"Could not read %s", util_path_name(t->path));
+        show_notice(msg);
+        return 0;
+    }
+    unsigned long long h = fnv64(data, len);
+    text_encoding enc;
+    int crlf;
+    WCHAR *w = util_decode_text(data, len, &enc, &crlf);
+    free(data);
+    if (!w) return 0;
+    reload_tab(i, w, enc, crlf, tm, sz, h);
+    free(w);
+    watch_sync();
+    return 1;
+}
+
+/* The question about a file that changed on disk while tab i has unsaved
+ * changes. save: asked before saving (Overwrite / Reload / Cancel).
+ * Returns 1 to reload, 2 to keep (or overwrite with) this version, 0 to
+ * cancel. */
+static int ext_dialog(int i, int save)
+{
+    WCHAR head[DOMDLY_PATH_MAX + 64];
+    swprintf(head, DOMDLY_PATH_MAX + 64, L"%s was changed on disk", util_path_name(g_tabs[i].path));
+    TASKDIALOG_BUTTON ask[] = {
+        {101, L"Reload from disk\nThe version on disk replaces your unsaved changes (Undo brings them back)."},
+        {102, L"Keep my version\nYour text stays; saving it writes over the version on disk."}};
+    TASKDIALOG_BUTTON saving[] = {
+        {102, L"Overwrite\nSave your version over the version on disk."},
+        {101, L"Reload from disk\nThe version on disk replaces your unsaved changes (Undo brings them back)."}};
+    TASKDIALOGCONFIG tc;
+    memset(&tc, 0, sizeof tc);
+    tc.cbSize = sizeof tc;
+    tc.hwndParent = g_main;
+    tc.hInstance = g_inst;
+    tc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    tc.pszWindowTitle = L"Domdly";
+    tc.pszMainIcon = TD_WARNING_ICON;
+    tc.pszMainInstruction = head;
+    tc.pszContent = save ? L"Another program, or a sync tool bringing a change from another device, changed this file "
+                           L"after you opened or last saved it."
+                         : L"Another program, or a sync tool bringing a change from another device, changed this file. "
+                           L"This tab has unsaved changes.";
+    tc.pButtons = save ? saving : ask;
+    tc.cButtons = 2;
+    tc.nDefaultButton = save ? IDCANCEL : 102;
+    if (save) tc.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    int pressed = 0;
+    if (FAILED(TaskDialogIndirect(&tc, &pressed, NULL, NULL))) return save ? 0 : 2;
+    if (pressed == 101) return 1;
+    if (pressed == 102) return 2;
+    return save ? 0 : 2; /* closing the question keeps the text */
+}
+
+/* The active tab's file changed on disk while it has unsaved changes: ask
+ * (only while the window is in front; otherwise when it comes back). */
+static void ext_ask_current(void)
+{
+    if (g_ext_asking || g_cur < 0 || g_cur >= g_ntabs || g_tabs[g_cur].ext_state != EXT_CHANGED) return;
+    if (GetForegroundWindow() != g_main) return;
+    g_ext_asking = 1;
+    int i = g_cur;
+    int r = ext_dialog(i, 0);
+    g_ext_asking = 0;
+    if (i >= g_ntabs || g_tabs[i].ext_state != EXT_CHANGED) return;
+    if (r == 1) {
+        if (reload_from_disk(i)) show_notice(L"Reloaded from disk (Ctrl+Z brings your version back)");
+    } else {
+        /* the version on disk is taken note of: saving now overwrites it */
+        doc_tab *t = &g_tabs[i];
+        t->st_valid = 1;
+        t->st_time = t->ext_time;
+        t->st_size = t->ext_size;
+        t->st_hash = t->ext_hash;
+        t->ext_state = EXT_NONE;
+        watch_sync();
+    }
+}
+
+/* Looks at tab i's file on disk and acts on a change of its contents. */
+static void ext_check(int i)
+{
+    doc_tab *t = &g_tabs[i];
+    unsigned long long tm = 0, sz = 0;
+    if (!t->has_path || file_stat(t->path, &tm, &sz) != 1) return;
+    char *data = NULL;
+    size_t len = 0;
+    if (!util_read_file(t->path, &data, &len)) { /* still being written, or locked: again soon */
+        g_ext_retry_id = t->rec_id;
+        SetTimer(g_main, TIMER_EXTRETRY, 1500, NULL);
+        return;
+    }
+    unsigned long long h = fnv64(data, len);
+    text_encoding enc;
+    int crlf;
+    WCHAR *w = util_decode_text(data, len, &enc, &crlf);
+    free(data);
+    if (!w) return;
+    int modified = tab_modified(i);
+    if (!t->st_valid || h == t->st_hash) {
+        /* the same contents: touched only, or back after a deletion */
+        t->st_valid = 1;
+        t->st_time = tm;
+        t->st_size = sz;
+        t->st_hash = h;
+        if (t->ext_state == EXT_DELETED) t->ext_state = EXT_NONE;
+        if (!modified || t->ext_state != EXT_NONE) {
+            free(w);
+            return;
+        }
+    }
+    if (t->ext_state == EXT_CHANGED && h == t->ext_hash) { /* asked about already */
+        free(w);
+        return;
+    }
+    if (modified) {
+        /* the document may already read the same as the file */
+        int n = 0, m = 0;
+        WCHAR *cur = control_text(tab_edit(i), &n), *nw = to_cr(w, &m);
+        int same = cur && nw && n == m && memcmp(cur, nw, (size_t)n * sizeof(WCHAR)) == 0;
+        free(cur);
+        free(nw);
+        if (same) {
+            t->st_valid = 1;
+            t->st_time = tm;
+            t->st_size = sz;
+            t->st_hash = h;
+            t->ext_state = EXT_NONE;
+            if (i == g_cur && g_raw_line >= 0) raw_reset();
+            SendMessageW(tab_edit(i), EM_SETMODIFY, FALSE, 0);
+            rec_delete(i);
+            update_title();
+            invalidate_chrome();
+            free(w);
+            return;
+        }
+        free(w);
+        if (h == t->st_hash) return; /* back after a deletion, with changes on top: still unsaved */
+        t->ext_state = EXT_CHANGED;
+        t->ext_time = tm;
+        t->ext_size = sz;
+        t->ext_hash = h;
+        WCHAR msg[DOMDLY_PATH_MAX + 64];
+        swprintf(msg, DOMDLY_PATH_MAX + 64, L"%s was changed on disk", util_path_name(t->path));
+        show_notice(msg);
+        if (i == g_cur) PostMessageW(g_main, WM_APP_EXTASK, 0, 0);
+        watch_sync();
+        return;
+    }
+    reload_tab(i, w, enc, crlf, tm, sz, h);
+    free(w);
+    WCHAR msg[DOMDLY_PATH_MAX + 64];
+    swprintf(msg, DOMDLY_PATH_MAX + 64, L"Reloaded %s: the file changed on disk", util_path_name(t->path));
+    show_notice(msg);
+    watch_sync();
+}
+
+/* The watcher saw an open file change or disappear. */
+static void on_file_event(const file_event *ev)
+{
+    tab_store();
+    int i = tab_by_id(ev->id);
+    if (i < 0 || !g_tabs[i].has_path || _wcsicmp(g_tabs[i].path, ev->path) != 0) return;
+    doc_tab *t = &g_tabs[i];
+    if (!ev->exists) {
+        if (t->ext_state == EXT_DELETED) return;
+        t->ext_state = EXT_DELETED;
+        /* the text stays, and counts as unsaved: Save writes the file again */
+        SendMessageW(tab_edit(i), EM_SETMODIFY, TRUE, 0);
+        t->rec_dirty = 1;
+        if (!g_rec_off) SetTimer(g_main, TIMER_RECOVER, 2000, NULL);
+        WCHAR msg[DOMDLY_PATH_MAX + 96];
+        swprintf(msg, DOMDLY_PATH_MAX + 96, L"%s was deleted on disk; your text is kept",
+                 util_path_name(t->path));
+        show_notice(msg);
+        update_title();
+        invalidate_chrome();
+        return;
+    }
+    if (t->st_valid && t->ext_state == EXT_NONE && ev->time == t->st_time && ev->size == t->st_size) return;
+    if (t->ext_state == EXT_CHANGED && ev->time == t->ext_time && ev->size == t->ext_size) return;
+    ext_check(i);
+}
+
+/* Save (not Save As) of the active tab: when its file was changed on disk
+ * since it was loaded or saved, ask first. Returns 1 to go on and write. */
+static int save_check_disk(void)
+{
+    tab_store();
+    if (!disk_differs(g_cur)) return 1;
+    int r = ext_dialog(g_cur, 1);
+    if (r == 2) return 1;
+    if (r == 1 && reload_from_disk(g_cur)) show_notice(L"Reloaded from disk (Ctrl+Z brings your version back)");
+    else watch_sync();
+    return 0;
+}
+
 /* Auto Save: every document that has a file and unsaved changes is saved. */
 static void autosave_all(void)
 {
     if (!S.auto_save) return;
     sync_raw(0); /* the Read view's pending edit reaches the source first */
     tab_store();
-    int failed = -1;
+    int failed = -1, held = -1;
     for (int i = 0; i < g_ntabs; i++) {
         doc_tab *t = &g_tabs[i];
         if (!t->has_path || !SendMessageW(t->edit, EM_GETMODIFY, 0, 0)) continue;
-        if (!write_doc(t->edit, t->path, t->crlf, t->enc)) {
+        /* never over a file that was changed or deleted elsewhere: the user decides */
+        if (t->ext_state != EXT_NONE || disk_differs(i)) {
+            held = i;
+            continue;
+        }
+        unsigned long long hash = 0;
+        if (!write_doc(t->edit, t->path, t->crlf, t->enc, &hash)) {
             failed = i;
             continue;
         }
@@ -5161,11 +6290,18 @@ static void autosave_all(void)
         if (t->enc != ENC_UTF8_BOM) t->enc = ENC_UTF8;
         if (i == g_cur) g_enc = t->enc;
         rec_delete(i);
+        stamp_saved(i, hash);
     }
     if (failed >= 0) {
         WCHAR msg[DOMDLY_PATH_MAX + 64];
         swprintf(msg, DOMDLY_PATH_MAX + 64, L"Auto Save could not save %s", util_path_name(g_tabs[failed].path));
         show_notice(msg);
+    } else if (held >= 0) {
+        WCHAR msg[DOMDLY_PATH_MAX + 96];
+        swprintf(msg, DOMDLY_PATH_MAX + 96, L"Auto Save did not save %s: the file was changed or deleted on disk",
+                 util_path_name(g_tabs[held].path));
+        show_notice(msg);
+        if (held == g_cur && g_tabs[held].ext_state == EXT_CHANGED) PostMessageW(g_main, WM_APP_EXTASK, 0, 0);
     }
     update_title();
     invalidate_chrome();
@@ -5213,11 +6349,38 @@ static void cmd_export_pdf(void)
     if (save_dialog(path, L"PDF document (*.pdf)\0*.pdf\0All files (*.*)\0*.*\0", L"pdf", initial)) export_pdf(path);
 }
 
-static void export_html_to(const WCHAR *path)
+/* md_image_reader for HTML export: a local picture file, up to
+ * MD_HTML_EMBED_MAX bytes. */
+static int export_read_image(void *ctx, const char *path, mdbuf *out)
+{
+    (void)ctx;
+    WCHAR *w = util_utf8_to_wide(path, -1);
+    if (!w) return 0;
+    for (WCHAR *p = w; *p; p++)
+        if (*p == '/') *p = L'\\';
+    WCHAR full[DOMDLY_PATH_MAX];
+    DWORD r = GetFullPathNameW(w, DOMDLY_PATH_MAX, full, NULL);
+    free(w);
+    if (r == 0 || r >= DOMDLY_PATH_MAX) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(full, GetFileExInfoStandard, &fa) || (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        fa.nFileSizeHigh || fa.nFileSizeLow > MD_HTML_EMBED_MAX)
+        return 0;
+    char *data;
+    size_t n;
+    if (!util_read_file(full, &data, &n)) return 0;
+    mdbuf_put(out, data, n);
+    free(data);
+    return 1;
+}
+
+/* Writes the document as a complete HTML page. Local pictures are embedded
+ * (data: URLs), so the file can be sent on its own; web addresses stay. */
+static int export_html_to(const WCHAR *path)
 {
     int len = 0;
     char *text = editor_utf8(&len);
-    if (!text) return;
+    if (!text) return 0;
     md_node *doc = md_parse(text, (size_t)len);
     free(text);
     WCHAR title_w[DOMDLY_PATH_MAX];
@@ -5225,16 +6388,33 @@ static void export_html_to(const WCHAR *path)
     WCHAR *dot = wcsrchr(title_w, L'.');
     if (dot) *dot = 0;
     char *title = util_wide_to_utf8(title_w, -1, NULL);
+    char *base = NULL;
+    if (g_has_path) {
+        WCHAR dir[DOMDLY_PATH_MAX];
+        util_path_dir(g_path, dir, DOMDLY_PATH_MAX);
+        base = util_wide_to_utf8(dir, -1, NULL);
+    }
+    md_html_options opt;
+    memset(&opt, 0, sizeof opt);
+    opt.read_image = export_read_image;
+    opt.base_dir = base; /* an unsaved document keeps relative paths */
     mdbuf html;
     mdbuf_init(&html);
-    md_render_html_page(doc, title ? title : "Domdly", &html);
+    HCURSOR old_cursor = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+    md_render_html_page_ex(doc, title ? title : "Domdly", &opt, &html);
+    SetCursor(old_cursor);
     md_free(doc);
     free(title);
-    if (!util_write_file_atomic(path, html.data, html.len))
+    free(base);
+    int ok = util_write_file_atomic(path, html.data, html.len);
+    if (!ok && g_main && IsWindowVisible(g_main))
         MessageBoxW(g_main, L"Could not write the HTML file.", L"Domdly", MB_ICONERROR | MB_OK);
     mdbuf_free(&html);
+    return ok;
 }
 
+/* Copy as HTML keeps picture paths as written: embedded pictures could make
+ * the clipboard text many megabytes long. */
 static void cmd_copy_html(void)
 {
     sync_raw(0);
@@ -5322,9 +6502,127 @@ static int is_markdown_path(const WCHAR *p)
            util_path_has_ext(p, L".mkd") || util_path_has_ext(p, L".txt");
 }
 
+/* Footnote labels match like link labels: case and runs of white space do
+ * not count. */
+static void label_norm(const char *s, mdbuf *o)
+{
+    int space = 0;
+    for (; *s; s++) {
+        if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+            space = o->len > 0;
+            continue;
+        }
+        if (space) mdbuf_putc(o, ' ');
+        space = 0;
+        mdbuf_putc(o, (char)(*s >= 'A' && *s <= 'Z' ? *s + 32 : *s));
+    }
+    mdbuf_putc(o, 0);
+}
+
+/* The source line of the definition of footnote `label`, or -1. */
+static int footnote_line(const char *label)
+{
+    int len = 0;
+    char *text = editor_utf8(&len);
+    if (!text) return -1;
+    md_node *doc = md_parse(text, (size_t)len);
+    mdbuf want;
+    mdbuf_init(&want);
+    label_norm(label, &want);
+    int line = -1;
+    for (const md_node *d = doc->note; d && line < 0; d = d->note) {
+        mdbuf have;
+        mdbuf_init(&have);
+        label_norm(d->info ? d->info : "", &have);
+        if (have.data && want.data && strcmp(have.data, want.data) == 0) line = d->line;
+        mdbuf_free(&have);
+    }
+    mdbuf_free(&want);
+    md_free(doc);
+    free(text);
+    return line;
+}
+
+/* A footnote reference was followed: to its note in the notes after the
+ * body (Read view), or to the line of its definition (Edit view). */
+static void footnote_jump(const char *label)
+{
+    int line = footnote_line(label);
+    if (line < 0) return;
+    if (is_read()) {
+        int k = -1;
+        for (int j = 0; j < g_mcount && k < 0; j++)
+            if (g_blk[j].note && g_mline[j] == line) k = j;
+        if (k < 0) k = marker_for_line(line); /* open as source right now, say */
+        if (k < 0) return;
+        RECT fr;
+        SendMessageW(g_prev, EM_GETRECT, 0, (LPARAM)&fr);
+        LONG a, b;
+        if (g_raw_line < 0 && blk_range(k, &a, &b)) set_sel(g_prev, a, a);
+        scroll_so_char_at(g_prev, g_mcp[k], fr.top + (fr.bottom - fr.top) / 3);
+        /* not scrolled past the end of the document */
+        GETTEXTLENGTHEX gl = {GTL_NUMCHARS, 1200};
+        LONG n = (LONG)SendMessageW(g_prev, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0);
+        POINTL endp;
+        SendMessageW(g_prev, EM_POSFROMCHAR, (WPARAM)&endp, n > 0 ? n - 1 : 0);
+        int room = fr.bottom - S_(40);
+        if (endp.y < room) {
+            POINT sp;
+            SendMessageW(g_prev, EM_GETSCROLLPOS, 0, (LPARAM)&sp);
+            sp.y -= room - endp.y;
+            if (sp.y < 0) sp.y = 0;
+            SendMessageW(g_prev, EM_SETSCROLLPOS, 0, (LPARAM)&sp);
+        }
+        return;
+    }
+    LONG cp = para_start_of_line(line);
+    RECT fr;
+    SendMessageW(g_edit, EM_GETRECT, 0, (LPARAM)&fr);
+    set_sel(g_edit, cp, cp);
+    scroll_so_char_at(g_edit, cp, fr.top + (fr.bottom - fr.top) / 3);
+}
+
+/* Ctrl+click in the Edit view on "[^label]": to its definition. */
+static int edit_footnote_click(LONG cp)
+{
+    LONG ls, le;
+    para_at(cp, &ls, &le, NULL);
+    WCHAR *t = get_range(g_edit, ls, le);
+    if (!t) return 0;
+    LONG o = cp - ls, n = (LONG)wcslen(t);
+    LONG a = o < n ? o : n - 1, b = 0;
+    if (a >= 0 && t[a] == ']') a--; /* on the closing bracket */
+    while (a >= 0 && t[a] != '[' && t[a] != ']') a--;
+    int ok = a >= 0 && t[a] == '[' && a + 1 < n && t[a + 1] == '^';
+    if (ok) {
+        for (b = a + 2; b < n && t[b] != ']' && t[b] != '['; b++) {}
+        ok = b < n && t[b] == ']' && b > a + 2 && o <= b + 1;
+    }
+    if (ok) {
+        t[b] = 0;
+        char *label = util_wide_to_utf8(t + a + 2, -1, NULL);
+        if (label) footnote_jump(label);
+        free(label);
+    }
+    free(t);
+    return ok;
+}
+
 static void open_link(const WCHAR *url)
 {
     if (!url || !*url) return;
+    if (wcsncmp(url, L"" MD_FOOTNOTE_LINK_PREFIX, wcslen(L"" MD_FOOTNOTE_LINK_PREFIX)) == 0) {
+        char *u8 = util_wide_to_utf8(url, -1, NULL);
+        mdbuf label;
+        mdbuf_init(&label);
+        if (u8 && md_footnote_link_label(u8, &label)) {
+            mdbuf_putc(&label, 0);
+            footnote_jump(label.data);
+        }
+        mdbuf_free(&label);
+        free(u8);
+        return;
+    }
     if (url[0] == '#') {
         scroll_to_anchor(url + 1);
         return;
@@ -5917,6 +7215,7 @@ static void update_menu(void)
     CheckMenuItem(m, IDM_TOGGLE_FMTBAR, MF_BYCOMMAND | (S.fmt_bar ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_WORDWRAP, MF_BYCOMMAND | (S.word_wrap ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_SPELLCHECK, MF_BYCOMMAND | (S.spell_check ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(m, IDM_SYNTAX_COLOR, MF_BYCOMMAND | (S.syntax_color ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_AUTOSAVE, MF_BYCOMMAND | (S.auto_save ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_OUTLINE, MF_BYCOMMAND | (S.tree_open && S.side_mode == 1 ? MF_CHECKED : MF_UNCHECKED));
     EnableMenuItem(m, IDM_UNDO, MF_BYCOMMAND | (SendMessageW(g_edit, EM_CANUNDO, 0, 0) ? MF_ENABLED : MF_GRAYED));
@@ -6142,6 +7441,12 @@ static void on_command(int id)
         InvalidateRect(g_prev, NULL, TRUE);
         settings_save(&S);
         break;
+    case IDM_SYNTAX_COLOR:
+        S.syntax_color = !S.syntax_color;
+        if (S.syntax_color) color_visible();
+        else color_clear();
+        settings_save(&S);
+        break;
     case IDM_ZOOM_IN: set_zoom(S.zoom + 10); break;
     case IDM_ZOOM_OUT: set_zoom(S.zoom - 10); break;
     case IDM_ZOOM_RESET: set_zoom(100); break;
@@ -6192,8 +7497,9 @@ typedef struct drop_target {
 /* Pictures dropped on the document are linked from it as Markdown images,
  * ![name](path), instead of being opened. */
 typedef struct dropped_images {
-    POINT pt;  /* screen point of the drop */
-    char *md;  /* one image per line */
+    POINT pt;     /* screen point of the drop */
+    int at_caret; /* pasted: at the caret instead of at pt */
+    char *md;     /* one image per line */
 } dropped_images;
 
 static int is_image_path(const WCHAR *p)
@@ -6281,30 +7587,38 @@ static void insert_dropped_images(const dropped_images *di)
 {
     if (!di->md || !*di->md) return;
     if (!is_read()) {
-        POINT c = di->pt;
-        ScreenToClient(g_edit, &c);
-        POINTL pl = {c.x, c.y};
-        LONG cp = (LONG)SendMessageW(g_edit, EM_CHARFROMPOS, 0, (LPARAM)&pl);
         WCHAR *w = util_utf8_to_wide(di->md, -1);
         if (!w) return;
         for (WCHAR *q = w; *q; q++)
             if (*q == '\n') *q = '\r';
-        set_sel(g_edit, cp, cp);
+        if (!di->at_caret) { /* pasted: over the selection */
+            POINT c = di->pt;
+            ScreenToClient(g_edit, &c);
+            POINTL pl = {c.x, c.y};
+            LONG cp = (LONG)SendMessageW(g_edit, EM_CHARFROMPOS, 0, (LPARAM)&pl);
+            set_sel(g_edit, cp, cp);
+        }
         replace_sel(w);
         free(w);
         SetFocus(g_edit);
         return;
     }
+    long raw_line = g_raw_line;
     if (g_raw_line >= 0) {
         POINT none = {0, 0};
         raw_open(-1, 0, none); /* finish the block that is open as source */
     }
     wys_flush();
-    POINT c = di->pt;
-    ScreenToClient(g_prev, &c);
-    POINTL pl = {c.x, c.y};
-    LONG cp = (LONG)SendMessageW(g_prev, EM_CHARFROMPOS, 0, (LPARAM)&pl);
-    int k = g_welcome_shown ? -1 : marker_for_cp(cp);
+    int k;
+    if (di->at_caret) { /* pasted: after the block of the caret */
+        k = g_welcome_shown ? -1 : raw_line >= 0 ? marker_for_line(raw_line) : marker_for_cp(get_sel(g_prev).cpMin);
+    } else {
+        POINT c = di->pt;
+        ScreenToClient(g_prev, &c);
+        POINTL pl = {c.x, c.y};
+        LONG cp = (LONG)SendMessageW(g_prev, EM_CHARFROMPOS, 0, (LPARAM)&pl);
+        k = g_welcome_shown ? -1 : marker_for_cp(cp);
+    }
     int at = k >= 0 ? g_blk[k].end + 1 : editor_line_count();
     mdbuf o;
     mdbuf_init(&o);
@@ -6313,9 +7627,176 @@ static void insert_dropped_images(const dropped_images *di)
         mdbuf_putc(&o, *q);
         if (*q == '\n') mdbuf_putc(&o, '\n'); /* each picture in a paragraph of its own */
     }
+    int tlen = 0;
+    char *src = editor_utf8(&tlen);
+    if (src && at < editor_line_count() && !line_blank(src, (size_t)tlen, at))
+        mdbuf_putc(&o, '\n'); /* a blank line before the text that follows */
+    free(src);
     splice_source(at, at - 1, o.data ? o.data : "");
     mdbuf_free(&o);
     wys_render_at(at + 1, 0);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Pasting a picture: a screenshot or a copied image is saved as a PNG file */
+/* next to the document (Pasted-YYYYMMDD-HHMMSS.png) and linked from it;    */
+/* picture files copied in Explorer are linked where they are, as when     */
+/* they are dropped. Text on the clipboard always wins.                     */
+/* ------------------------------------------------------------------------ */
+
+/* WIC, the Windows Imaging Component, encodes the PNG. Its identifiers are
+ * spelled out here so that no extra import library is needed. */
+static const GUID clsid_wic_factory = {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}};
+static const GUID iid_wic_factory = {0xec5ec8a9, 0xc395, 0x4314, {0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}};
+static const GUID guid_png_container = {0x1b7cfaf4, 0x713f, 0x473c, {0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf}};
+
+/* PNG bytes of a bitmap, or NULL. */
+static char *png_from_hbitmap(HBITMAP hb, size_t *out_len)
+{
+    IWICImagingFactory *f = NULL;
+    IWICBitmap *bm = NULL;
+    IStream *st = NULL;
+    IWICBitmapEncoder *enc = NULL;
+    IWICBitmapFrameEncode *fr = NULL;
+    char *out = NULL;
+    HRESULT hr = CoCreateInstance(&clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER, &iid_wic_factory, (void **)&f);
+    if (SUCCEEDED(hr)) hr = f->lpVtbl->CreateBitmapFromHBITMAP(f, hb, NULL, WICBitmapIgnoreAlpha, &bm);
+    if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(NULL, TRUE, &st);
+    if (SUCCEEDED(hr)) hr = f->lpVtbl->CreateEncoder(f, &guid_png_container, NULL, &enc);
+    if (SUCCEEDED(hr)) hr = enc->lpVtbl->Initialize(enc, st, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = enc->lpVtbl->CreateNewFrame(enc, &fr, NULL);
+    if (SUCCEEDED(hr)) hr = fr->lpVtbl->Initialize(fr, NULL);
+    if (SUCCEEDED(hr)) hr = fr->lpVtbl->WriteSource(fr, (IWICBitmapSource *)bm, NULL);
+    if (SUCCEEDED(hr)) hr = fr->lpVtbl->Commit(fr);
+    if (SUCCEEDED(hr)) hr = enc->lpVtbl->Commit(enc);
+    HGLOBAL g = NULL;
+    STATSTG ss;
+    if (SUCCEEDED(hr) && SUCCEEDED(GetHGlobalFromStream(st, &g)) &&
+        SUCCEEDED(st->lpVtbl->Stat(st, &ss, STATFLAG_NONAME)) && ss.cbSize.QuadPart > 0) {
+        size_t n = (size_t)ss.cbSize.QuadPart;
+        const void *p = GlobalLock(g);
+        if (p) {
+            out = (char *)malloc(n);
+            if (out) {
+                memcpy(out, p, n);
+                *out_len = n;
+            }
+            GlobalUnlock(g);
+        }
+    }
+    if (fr) fr->lpVtbl->Release(fr);
+    if (enc) enc->lpVtbl->Release(enc);
+    if (st) st->lpVtbl->Release(st);
+    if (bm) bm->lpVtbl->Release(bm);
+    if (f) f->lpVtbl->Release(f);
+    return out;
+}
+
+/* What a paste would take from the clipboard: 1 a picture, 2 files
+ * (Explorer), 0 neither (text, HTML or nothing). */
+static int clipboard_image_kind(void)
+{
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format")))
+        return 0;
+    if (IsClipboardFormatAvailable(RegisterClipboardFormatW(L"PNG")) || IsClipboardFormatAvailable(CF_DIBV5) ||
+        IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_BITMAP))
+        return 1;
+    return IsClipboardFormatAvailable(CF_HDROP) ? 2 : 0;
+}
+
+static void insert_pasted_images(char *md)
+{
+    dropped_images di;
+    memset(&di, 0, sizeof di);
+    di.at_caret = 1;
+    di.md = md;
+    insert_dropped_images(&di);
+}
+
+/* Pastes a picture from the clipboard. Returns 1 when the clipboard held
+ * one (also when the user then cancelled), 0 to paste as usual. */
+static int paste_image(void)
+{
+    int kind = clipboard_image_kind();
+    if (!kind) return 0;
+    if (kind == 2) { /* picture files: linked where they are */
+        mdbuf imgs;
+        mdbuf_init(&imgs);
+        int n_img = 0;
+        if (OpenClipboard(g_main)) {
+            HDROP hd = (HDROP)GetClipboardData(CF_HDROP);
+            UINT n = hd ? DragQueryFileW(hd, 0xFFFFFFFF, NULL, 0) : 0;
+            for (UINT i = 0; i < n && i < 256; i++) {
+                WCHAR path[DOMDLY_PATH_MAX];
+                if (!DragQueryFileW(hd, i, path, DOMDLY_PATH_MAX) || !is_image_path(path)) continue;
+                if (imgs.len) mdbuf_putc(&imgs, '\n');
+                append_image_md(&imgs, path);
+                n_img++;
+            }
+            CloseClipboard();
+        }
+        if (!n_img) {
+            mdbuf_free(&imgs);
+            return 0;
+        }
+        mdbuf_putc(&imgs, 0);
+        insert_pasted_images(imgs.data);
+        mdbuf_free(&imgs);
+        return 1;
+    }
+    /* the picture is saved next to the document, so it needs a folder */
+    if (!g_has_path) {
+        show_notice(L"Save the document first: a pasted picture is saved next to it");
+        if (!save_file(0)) return 1;
+    }
+    WCHAR dir[DOMDLY_PATH_MAX], file[DOMDLY_PATH_MAX];
+    util_path_dir(g_path, dir, DOMDLY_PATH_MAX);
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    for (int k = 1; k < 1000; k++) {
+        WCHAR suffix[16] = L"";
+        if (k > 1) swprintf(suffix, 16, L"-%d", k);
+        swprintf(file, DOMDLY_PATH_MAX, L"%s\\Pasted-%04u%02u%02u-%02u%02u%02u%s.png", dir, now.wYear, now.wMonth, now.wDay,
+                 now.wHour, now.wMinute, now.wSecond, suffix);
+        if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) break;
+    }
+    char *png = NULL;
+    size_t len = 0;
+    if (OpenClipboard(g_main)) {
+        UINT cf_png = RegisterClipboardFormatW(L"PNG");
+        HGLOBAL hg = IsClipboardFormatAvailable(cf_png) ? (HGLOBAL)GetClipboardData(cf_png) : NULL;
+        const unsigned char *p = hg ? (const unsigned char *)GlobalLock(hg) : NULL;
+        if (p) { /* PNG as it is (keeps transparency) */
+            size_t n = GlobalSize(hg);
+            if (n > 8 && memcmp(p, "\x89PNG", 4) == 0 && (png = (char *)malloc(n)) != NULL) {
+                memcpy(png, p, n);
+                len = n;
+            }
+            GlobalUnlock(hg);
+        }
+        if (!png) { /* a bitmap (Windows makes one from a DIB) */
+            HBITMAP hb = (HBITMAP)GetClipboardData(CF_BITMAP);
+            if (hb) png = png_from_hbitmap(hb, &len);
+        }
+        CloseClipboard();
+    }
+    if (!png || !util_write_file_atomic(file, png, len)) {
+        show_notice(png ? L"Could not save the pasted picture" : L"Could not read the picture on the clipboard");
+        free(png);
+        return 1;
+    }
+    free(png);
+    mdbuf md;
+    mdbuf_init(&md);
+    append_image_md(&md, file);
+    mdbuf_putc(&md, 0);
+    insert_pasted_images(md.data);
+    mdbuf_free(&md);
+    WCHAR msg[DOMDLY_PATH_MAX + 32];
+    swprintf(msg, DOMDLY_PATH_MAX + 32, L"Picture saved as %s", util_path_name(file));
+    show_notice(msg);
+    tree_sync(1); /* the new file appears in the sidebar */
+    return 1;
 }
 
 static int first_dropped_file(IDataObject *data, WCHAR *out, UINT cap)
@@ -6667,6 +8148,13 @@ static void spell_mark_tokens(const WCHAR *t, LONG n, unsigned char *skip, int m
                         memset(skip + j, 1, (size_t)(e - j + 1));
                         j = e;
                     }
+                } else if (t[j] == '[' && j + 1 < le && t[j + 1] == '^') { /* [^label] of a footnote */
+                    LONG e = j + 2;
+                    while (e < le && t[e] != ']') e++;
+                    if (e < le) {
+                        memset(skip + j, 1, (size_t)(e - j + 1));
+                        j = e;
+                    }
                 } else if (t[j] == ']' && j + 1 < le && t[j + 1] == '(') { /* [text](target) */
                     LONG e = j + 2;
                     while (e < le && t[e] != ')') e++;
@@ -6683,6 +8171,53 @@ static void spell_mark_tokens(const WCHAR *t, LONG n, unsigned char *skip, int m
             }
         }
         ls = le + 1;
+    }
+}
+
+/* YAML front matter at the start of t[0..n) (lines end with CR), as the
+ * parser sees it: a "---" first line closed by "---" or "...", trailing
+ * spaces allowed. Returns the offset just past the closing line, or 0. */
+static LONG spell_front_matter_end(const WCHAR *t, LONG n)
+{
+    LONG i = 0;
+    for (int line = 0; i < n || line == 0; line++) {
+        LONG e = i;
+        while (e < n && t[e] != L'\r' && t[e] != L'\n') e++;
+        LONG k = e;
+        while (k > i && t[k - 1] == ' ') k--;
+        int three = k - i == 3 && ((t[i] == '-' && t[i + 1] == '-' && t[i + 2] == '-') ||
+                                   (line > 0 && t[i] == '.' && t[i + 1] == '.' && t[i + 2] == '.'));
+        if (line == 0 && (!three || t[i] != '-')) return 0;
+        if (line > 0 && three) return e;
+        if (e >= n) return 0;
+        i = e + 1;
+    }
+    return 0;
+}
+
+/* Read view: the properties box of the front matter is metadata, not prose;
+ * so is the YAML when the front matter is open as Markdown source. */
+static void spell_mark_front_matter(LONG a, LONG n, unsigned char *skip)
+{
+    for (int k = 0; k < g_mcount; k++) {
+        LONG ms = g_mcp[k], me = k + 1 < g_mcount ? g_mcp[k + 1] : prev_len();
+        if (g_blk[k].line != 0 || me <= a || ms >= a + n) continue;
+        LONG fe = 0;
+        if (g_blk[k].kind == BK_META && !g_blk[k].note) {
+            fe = me;
+        } else if (g_blk[k].kind == BK_NONE) { /* the region open as source, if it starts the document */
+            WCHAR *t = prev_text(ms + 1, me);
+            if (t) {
+                LONG tn = (LONG)wcslen(t), i = 0;
+                while (i < tn && (t[i] == MD_RTF_RAW_START || t[i] == L'\r')) i++;
+                LONG e = spell_front_matter_end(t + i, tn - i);
+                if (e) fe = ms + 1 + i + e;
+                free(t);
+            }
+        }
+        if (fe <= ms) continue;
+        LONG s0 = ms > a ? ms : a, s1 = fe < a + n ? fe : a + n;
+        if (s1 > s0) memset(skip + (s0 - a), 1, (size_t)(s1 - s0));
     }
 }
 
@@ -6733,7 +8268,7 @@ static spell_hit *spell_scan(HWND h, LONG a, LONG b, int *count)
         b = (LONG)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&br) + 80;
     }
     WCHAR *t = NULL, *all = NULL;
-    LONG n = 0;
+    LONG n = 0, fm_end = 0;
     int fenced = 0;
     if (read) {
         LONG len = prev_len();
@@ -6750,6 +8285,7 @@ static spell_hit *spell_scan(HWND h, LONG a, LONG b, int *count)
             free(all);
             return NULL;
         }
+        fm_end = spell_front_matter_end(all, len); /* YAML front matter is not prose */
         /* start at a line start so that fences and code spans are seen whole,
            knowing whether that line is inside fenced code */
         while (a > 0 && all[a - 1] != '\r') a--;
@@ -6774,7 +8310,12 @@ static spell_hit *spell_scan(HWND h, LONG a, LONG b, int *count)
     spell_hit *hits = NULL;
     int nh = 0, cap = 0;
     if (skip) {
-        if (read) spell_mark_runs(a, n, skip);
+        if (read) {
+            spell_mark_runs(a, n, skip);
+            spell_mark_front_matter(a, n, skip);
+        } else if (fm_end > a) {
+            memset(skip, 1, (size_t)((fm_end < b ? fm_end : b) - a));
+        }
         spell_mark_tokens(t, n, skip, !read, fenced);
         LONG i = 0;
         while (i < n) {
@@ -6921,16 +8462,31 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR i
     if (m == WM_KEYDOWN) {
         int ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
         if (w == VK_RETURN && !ctrl && !alt && !shift && handle_enter()) return 0;
-        /* RichEdit paragraph formatting shortcuts make no sense in Markdown. */
-        if (ctrl && !alt && (w == 'E' || w == 'L' || w == 'R' || w == 'J' || w == '5' || w == VK_OEM_PLUS)) return 0;
+        /* RichEdit's own formatting shortcuts (bold, underline, alignment,
+           spacing, font size, caps...) make no sense in Markdown source: with
+           Ctrl only editing and caret keys get through (Ctrl+Alt is AltGr). */
+        if (ctrl && !alt) {
+            int letter = (w >= 'A' && w <= 'Z') || (w >= '0' && w <= '9');
+            int allowed = w == 'A' || w == 'C' || w == 'V' || w == 'X' || w == 'Z' || w == 'Y';
+            if ((letter && !allowed) || w == VK_SPACE || (w >= VK_OEM_1 && w <= VK_OEM_8) || w == VK_OEM_102) return 0;
+        }
         if (w == VK_TAB && !ctrl && !alt && edit_table_tab(shift)) { /* from cell to cell in a table */
             g_slash_eat = 1;
             return 0;
         }
         /* HTML on the clipboard (from a browser or a word processor) is pasted as Markdown */
-        if (((w == 'V' && ctrl && !shift) || (w == VK_INSERT && shift && !ctrl)) && !alt && paste_html_edit(h)) return 0;
+        if (((w == 'V' && ctrl && !shift) || (w == VK_INSERT && shift && !ctrl)) && !alt &&
+            (paste_image() || paste_html_edit(h)))
+            return 0;
     }
-    if (m == WM_PASTE && paste_html_edit(h)) return 0;
+    if (m == WM_PASTE && (paste_image() || paste_html_edit(h))) return 0;
+    if (m == WM_LBUTTONUP && (w & MK_CONTROL) && h == g_edit) { /* Ctrl+click on [^label]: to its definition */
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        POINTL pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        LONG cp = (LONG)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&pt);
+        if (cp >= 0) edit_footnote_click(cp);
+        return r;
+    }
     if (m == WM_CHAR && w == '/') { /* "/" on an empty line opens the slash menu */
         CHARRANGE cr = get_sel(h);
         LONG ps, pe;
@@ -6939,8 +8495,16 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR i
         if (cr.cpMin == cr.cpMax && ps == pe) slash_open(h, cr.cpMin);
         return r;
     }
+    if (m == WM_IME_STARTCOMPOSITION) g_ime = 1;
+    if (m == WM_IME_ENDCOMPOSITION) {
+        g_ime = 0;
+        color_schedule(COLOR_DELAY);
+    }
     LRESULT r = DefSubclassProc(h, m, w, l);
-    if (m == WM_PAINT) spell_paint(h);
+    if (m == WM_PAINT) {
+        spell_paint(h);
+        color_check(h);
+    }
     if (m == WM_PAINT && GetWindowTextLengthW(h) == 0) {
         /* placeholder for an empty document */
         HDC dc = GetDC(h);
@@ -8539,7 +10103,7 @@ static void show_context_menu(HWND h, int sx, int sy)
     int sel = cr.cpMin != cr.cpMax;
     int can_undo = SendMessageW(g_edit, EM_CANUNDO, 0, 0) || (read && SendMessageW(g_prev, EM_CANUNDO, 0, 0));
     int can_redo = SendMessageW(g_edit, EM_CANREDO, 0, 0) || (read && SendMessageW(g_prev, EM_CANREDO, 0, 0));
-    int can_paste = IsClipboardFormatAvailable(CF_UNICODETEXT);
+    int can_paste = IsClipboardFormatAvailable(CF_UNICODETEXT) || clipboard_image_kind() != 0;
     menu_add(m, IDM_UNDO, L"&Undo\tCtrl+Z", can_undo);
     menu_add(m, IDM_REDO, L"&Redo\tCtrl+Y", can_redo);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -8591,6 +10155,20 @@ static void show_context_menu(HWND h, int sx, int sy)
     SetFocus(h);
 }
 
+/* The welcome page (or an empty document) gives way to an empty page where
+ * typing starts the document: after a click, or when a key is typed straight
+ * away (a new tab, say). */
+static int welcome_start(int click)
+{
+    if (!(g_welcome_shown || g_mcount == 0) || g_raw_line >= 0 || (!click && g_pend == -2)) return 0;
+    g_welcome_off = 1;
+    render_preview();
+    CHARRANGE z = get_sel(g_prev);
+    g_pend = -2;
+    g_pend_cp = z.cpMin;
+    return 1;
+}
+
 static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
 {
     (void)id;
@@ -8620,15 +10198,7 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
             if (!raw_bounds(&rs, &re) || cr.cpMin < rs || cr.cpMin > re) raw_leave_at(pt);
             return r;
         }
-        if (g_welcome_shown || g_mcount == 0) {
-            /* nothing to edit yet: an empty page where typing starts the document */
-            g_welcome_off = 1;
-            render_preview();
-            CHARRANGE z = get_sel(h);
-            g_pend = -2;
-            g_pend_cp = z.cpMin;
-            return r;
-        }
+        if (welcome_start(1)) return r;
         /* a click between blocks or below the last one */
         if (g_pend_stale) {
             pend_discard();
@@ -8722,6 +10292,7 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
             if ((w >= 0x20 || w == '\t') && !raw_edit_allowed(0)) return 0;
             break;
         case WM_PASTE:
+            if (paste_image()) return 0; /* after the block, as in the Read view */
             if (raw_edit_allowed(0)) {
                 char *md = clipboard_html_md(); /* HTML from a web page comes in as Markdown */
                 WCHAR *wm = md ? util_utf8_to_wide(md, -1) : NULL;
@@ -8760,7 +10331,10 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
         switch (w) {
         case VK_RETURN:
             g_eat_char = 1;
-            if (!ctrl && !alt) {
+            if (!ctrl && !alt) welcome_start(0);
+            if (!ctrl && !alt && shift) {
+                wys_line_break();
+            } else if (!ctrl && !alt) {
                 wys_enter();
             } else if (ctrl && !alt && !shift) {
                 /* Ctrl+Enter in a table or code block: a new paragraph after it */
@@ -8847,6 +10421,7 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
             return native_edit(h, m, w, l, k);
         }
         if (w < 0x20) return 0;
+        welcome_start(0);
         wys_char(h, m, w, l);
         return 0;
     }
@@ -9511,8 +11086,9 @@ static void ol_collect(const md_node *n, ol_list *o)
             for (size_t i = 0; i < t.len; i++) mdbuf_putc(&o->titles, t.data[i] == '\n' ? ' ' : t.data[i]);
             mdbuf_free(&t);
             mdbuf_putc(&o->titles, '\n');
-        } else if (c->first && c->type != MD_TABLE && c->type != MD_PARAGRAPH) {
-            ol_collect(c, o); /* headings inside quotes and lists */
+        } else if (c->first && c->type != MD_TABLE && c->type != MD_PARAGRAPH && c->type != MD_FOOTNOTE_DEF &&
+                   c->type != MD_FRONT_MATTER) {
+            ol_collect(c, o); /* headings inside quotes and lists (not in front matter or footnotes) */
         }
     }
 }
@@ -9768,7 +11344,11 @@ static HWND create_richedit(HWND parent, DWORD style)
                                  style,
                              0, 0, 10, 10, parent, NULL, g_inst, NULL);
     if (!h) return NULL;
-    SendMessageW(h, EM_SETTEXTMODE, style & ES_READONLY ? TM_RICHTEXT : (TM_PLAINTEXT | TM_MULTILEVELUNDO), 0);
+    /* The Edit view is a rich text control too, only so that the syntax
+     * coloring can color ranges; olecb_attach_plain() keeps pastes, drops
+     * and copies plain text, and edit_proc() refuses RichEdit's own
+     * formatting shortcuts. */
+    SendMessageW(h, EM_SETTEXTMODE, TM_RICHTEXT | (style & ES_READONLY ? 0 : TM_MULTILEVELUNDO), 0);
     SendMessageW(h, EM_EXLIMITTEXT, 0, 0x7FFFFFFE);
     LRESULT lang = SendMessageW(h, EM_GETLANGOPTIONS, 0, 0);
     lang &= ~(IMF_AUTOFONT | IMF_DUALFONT | IMF_AUTOFONTSIZEADJUST);
@@ -9845,6 +11425,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         layout();
         update_title();
         register_drop_target();
+        watch_start();
         return 0;
 
     case WM_SIZE:
@@ -9864,6 +11445,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_COMMAND:
         if ((HWND)lp == g_edit && HIWORD(wp) == EN_CHANGE) {
+            if (g_coloring) return 0; /* colors, fonts: not an edit */
+            g_col_edit = NULL;
+            color_schedule(COLOR_DELAY);
             update_title();
             if (g_cur >= 0 && g_cur < g_ntabs) g_tabs[g_cur].rec_dirty = 1;
             if (!g_rec_off) SetTimer(hwnd, TIMER_RECOVER, 2000, NULL);
@@ -9920,6 +11504,11 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, &g_rc_bottom, FALSE);
         } else if (wp == TIMER_OUTLINE) {
             outline_rebuild();
+        } else if (wp == TIMER_COLOR) {
+            color_visible();
+        } else if (wp == TIMER_EXTRETRY) {
+            int i = tab_by_id(g_ext_retry_id);
+            if (i >= 0) ext_check(i);
         } else if (wp == TIMER_WORDS) {
             update_word_count();
             update_status();
@@ -10108,6 +11697,17 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         slash_update();
         return 0;
 
+    case WM_APP_FILE: {
+        file_event *ev = (file_event *)lp;
+        if (ev) on_file_event(ev);
+        free(ev);
+        return 0;
+    }
+
+    case WM_APP_EXTASK:
+        ext_ask_current();
+        return 0;
+
     case WM_APP_GAP:
         g_gap_posted = 0;
         if (GetKeyState(VK_LBUTTON) >= 0) gap_resolve(g_nav_dir);
@@ -10122,7 +11722,12 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_ACTIVATEAPP:
         if (!wp) slash_close();
-        if (wp) tree_sync(1); /* files may have changed meanwhile */
+        if (wp) {
+            tree_sync(1); /* files may have changed meanwhile */
+            watch_poke();
+            if (g_cur >= 0 && g_cur < g_ntabs && g_tabs[g_cur].ext_state == EXT_CHANGED)
+                PostMessageW(g_main, WM_APP_EXTASK, 0, 0);
+        }
         else if (S.auto_save) autosave_all(); /* Auto Save also when the window loses focus */
         break;
 
@@ -10180,6 +11785,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        watch_stop();
+        RemovePropW(hwnd, L"Domdly.ColorMicros");
         tab_store();
         for (int i = 0; i < g_ntabs; i++)
             if (g_tabs[i].tom) g_tabs[i].tom->lpVtbl->Release(g_tabs[i].tom);
@@ -10204,7 +11811,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static const WCHAR *first_file_arg(int argc, WCHAR **argv)
 {
     for (int i = 1; i < argc; i++) {
-        if (_wcsicmp(argv[i], L"--pdf") == 0) {
+        if (_wcsicmp(argv[i], L"--pdf") == 0 || _wcsicmp(argv[i], L"--html") == 0) {
             i++; /* skip the output file */
             continue;
         }
@@ -10246,7 +11853,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show)
 
     /* One window: a second start hands its files to the running Domdly, which
      * opens them in new tabs. --new-window keeps a separate window. */
-    if (argv && !flag_value(argc, argv, L"--pdf") && !has_flag(argc, argv, L"--new-window")) {
+    if (argv && !flag_value(argc, argv, L"--pdf") && !flag_value(argc, argv, L"--html") &&
+        !has_flag(argc, argv, L"--new-window")) {
         HWND other = FindWindowW(MAIN_CLASS, NULL);
         if (other) {
             DWORD pid = 0;
@@ -10287,6 +11895,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show)
     WCHAR file_full[DOMDLY_PATH_MAX] = L"";
     if (file) GetFullPathNameW(file, DOMDLY_PATH_MAX, file_full, NULL);
     const WCHAR *pdf_out = argv ? flag_value(argc, argv, L"--pdf") : NULL;
+    const WCHAR *html_out = argv && !pdf_out ? flag_value(argc, argv, L"--html") : NULL;
+    if (html_out) pdf_out = html_out; /* the same windowless conversion */
     g_rec_off = pdf_out != NULL; /* a conversion has nothing to recover */
     if (!pdf_out && !(argv && has_flag(argc, argv, L"--portable")) && inst_startup_offer(&S, file ? file_full : NULL)) {
         LocalFree(argv);
@@ -10339,10 +11949,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show)
                                 CW_USEDEFAULT, 1200, 800, NULL, NULL, hinst, NULL);
     if (!hwnd) return 1;
     if (pdf_out) {
-        /* Domdly.exe file.md --pdf out.pdf: convert without showing a window */
+        /* Domdly.exe file.md --pdf out.pdf (or --html out.html): convert
+           without showing a window */
         WCHAR out_full[DOMDLY_PATH_MAX];
         GetFullPathNameW(pdf_out, DOMDLY_PATH_MAX, out_full, NULL);
-        int ok = file && open_file(file_full) && export_pdf(out_full);
+        int ok = file && open_file(file_full) && (html_out ? export_html_to(out_full) : export_pdf(out_full));
         DestroyWindow(hwnd);
         LocalFree(argv);
         OleUninitialize();

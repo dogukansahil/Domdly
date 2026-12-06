@@ -21,15 +21,24 @@ enum {
     MD_RUN_STRIKE = 4,
     MD_RUN_CODE = 8,   /* inline code; other flags are ignored inside it */
     MD_RUN_LINK = 16,  /* link text; url holds the target */
-    MD_RUN_BREAK = 32  /* a hard line break; text is ignored */
+    MD_RUN_BREAK = 32, /* a hard line break; text is ignored */
+    MD_RUN_FOOTNOTE = 64 /* a footnote reference shown as text (its number);
+                            url holds the label; written as "[^label]" */
 };
 
 typedef struct md_run {
     const char *text; /* UTF-8, not NUL terminated */
     size_t len;
     unsigned flags;
-    const char *url; /* MD_RUN_LINK only, NUL terminated */
+    const char *url; /* MD_RUN_LINK and MD_RUN_FOOTNOTE only, NUL terminated */
 } md_run;
+
+/* A MD_RUN_LINK run whose url starts with MD_FOOTNOTE_LINK_PREFIX (how
+ * md_render_rtf() writes footnote references) counts as MD_RUN_FOOTNOTE
+ * with the label decoded from the url. Neighbouring runs of the same
+ * footnote are written once. Footnote references keep the bold, italic and
+ * strikethrough around them; plain text "[^1]" is escaped like any other
+ * text, so text typed in a formatted view stays literal. */
 
 /* Appends the Markdown for a sequence of runs to out.
  *   table_cell   escape "|" as well
