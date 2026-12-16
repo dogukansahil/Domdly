@@ -94,7 +94,6 @@ typedef struct doc {
     unsigned ins_toggle; /* Ctrl+B... without a selection: MD_RUN_* flags flipped for the next typing */
     int ins_at;         /* where that typing goes */
     guint flush_idle;
-    int no_welcome;     /* everything was deleted in the Read view: an empty page, no hint */
     int btn1;           /* the left button is down in the Read view */
     int clicked;        /* a click just placed the caret (a picture or the like opens as source) */
     double keep_y;      /* where the caret was on screen before rendering again */
@@ -1140,10 +1139,6 @@ static void render_read(doc *d)
     blocks(&c, tree);
     block_notes(&c, tree);
     if (d->raw_line >= 0 && !d->raw_done) block_raw(&c);
-    if (!tree->first && !d->no_welcome) {
-        push(&c, tag(d, "muted"));
-        insert(&c, "Nothing to read yet. Start typing, press Ctrl+E to write Markdown, or open a file with Ctrl+O.", -1);
-    }
     /* the end of each block's text moves with typing at its end from now on */
     for (guint i = 0; i < d->blks->len; i++) {
         rblk *b = blk(d, (int)i);
@@ -2337,7 +2332,6 @@ static void set_doc_text(doc *d, const char *text)
     gtk_text_buffer_place_cursor(d->ebuf, &s);
     d->read_stale = 1;
     d->raw_line = d->raw_last = -1;
-    d->no_welcome = 0;
     hl_cancel(d);
     if (g_syntax) hl_paint(d, 0); /* colored at once, not after the typing pause */
 }
@@ -5841,7 +5835,6 @@ static void op_replace_all(doc *d, const char *text, int is_md)
     char *md = g_strndup(o.data ? o.data : "", o.len);
     mdbuf_free(&o);
     splice_source(d, 0, src_lines(d) - 1, md);
-    d->no_welcome = 1;
     int nl = count_nl(md);
     wys_render_at(d, is_md ? nl : 0, is_md ? CARET_END : nchars(text));
     if (is_md && nblk(d)) { /* pasted: the caret after the last block */
@@ -7023,7 +7016,6 @@ static gboolean undo_idle(gpointer data)
     GtkTextIter it;
     gtk_text_buffer_get_iter_at_mark(d->ebuf, &it, gtk_text_buffer_get_insert(d->ebuf));
     d->raw_line = d->raw_last = -1;
-    d->no_welcome = 0;
     wys_render_at(d, gtk_text_iter_get_line(&it), 0);
     return G_SOURCE_REMOVE;
 }
@@ -7453,7 +7445,6 @@ static gboolean read_table_inserted(gpointer data)
     int line = gtk_text_iter_get_line(&it);
     if (table_at_line(d, line, &tp)) line = tp.first;
     d->raw_line = d->raw_last = -1;
-    d->no_welcome = 0;
     wys_render_at(d, line, 0);
     for (int k = 0; k < nblk(d); k++)
         if (blk(d, k)->kind == RB_TABLE && blk(d, k)->line == line) focus_cell(grid_cell(blk(d, k)->grid, 0, 0), 1);

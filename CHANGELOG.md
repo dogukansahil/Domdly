@@ -14,9 +14,16 @@ Every change that reaches `main` is listed under *Unreleased* first. A release m
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-16
+
 ### Changed
 
+- A new or empty document is a blank page: the Read view no longer shows a welcome page (Windows) or a hint (Linux) in an empty tab, so closing the last document leaves an empty, untitled tab. Typing starts the document at once, and *Save* asks where to save it, as before. The Markdown sample is still in *Help > Markdown Sample*. Windows and Linux.
 - README: the size of `Domdly.exe` and of the Debian package, and the memory Domdly uses on Windows with a document open, measured.
+
+### Fixed
+
+- Windows, Read view: a table row or a line that crossed the bottom edge of the page could be drawn into the empty margin above the status bar and stay there while the document scrolled under it, as a copy of the row over the text (#1). The margins above and below the page are now always clean, and a scroll paints the whole view again, so no half-drawn row is moved up with it. Seen most often in virtual machines.
 
 ## [1.3.0] - 2026-12-06
 
@@ -128,7 +135,8 @@ First public version.
 - Separate build outputs: `build/windows/` (`build.bat`) and `build/linux/` (`build.sh`).
 - Repository cover image (`docs/images/cover.png`, 1280 x 640) drawn by `tools/mkcover.c`.
 
-[Unreleased]: https://github.com/dogukansahil/Domdly/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/dogukansahil/Domdly/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/dogukansahil/Domdly/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/dogukansahil/Domdly/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/dogukansahil/Domdly/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/dogukansahil/Domdly/compare/v1.1.1...v1.1.2

@@ -228,16 +228,7 @@ static int g_syncing;       /* editor changes made by Domdly itself */
 static int g_raw_cmd;       /* running an editor command for the Read view */
 static int g_hold_redraw;   /* caller already froze the Read view */
 static int g_link_clicked;
-static int g_welcome_shown;
 static int g_raw_shown;     /* the Read view shows the region for g_raw_line */
-
-static const char welcome_md[] =
-    "# Welcome to Domdly\n\n"
-    "There is nothing to read yet. Click anywhere here and start typing, as in a word processor.\n\n"
-    "- **Ctrl+O** opens files, each in its own tab; **Ctrl+S** saves.\n"
-    "- Drop `.md` files anywhere on this window.\n"
-    "- **Ctrl+B**, **Ctrl+I**, **Ctrl+1** to **3** and the list shortcuts format text; **Ctrl+E** shows the Markdown.\n"
-    "- **Menu \xE2\x86\x92 Help \xE2\x86\x92 Markdown Sample** shows everything Domdly can render.\n";
 
 static int S_(int px) { return util_scale(px, g_dpi); }
 static float SF(float px) { return px * (float)g_dpi / 96.0f; }
@@ -2138,7 +2129,7 @@ static void block_node_cb(void *user, const md_node *n)
     g_node_set = 1;
     b->line = n->line;
     b->end = n->end_line >= n->line ? n->end_line : n->line;
-    b->editable = !g_welcome_shown;
+    b->editable = 1;
     const md_node *inl = n; /* the node holding the inline content */
     switch (n->type) {
     case MD_PARAGRAPH: b->kind = BK_PARA; break;
@@ -2301,7 +2292,6 @@ static int editor_line_count(void);
 static int g_wys_dirty = -1; /* block whose text changed in the Read view */
 static int g_pend = -1;      /* block followed by a new, still empty paragraph
                                 (-2: the document is empty, typing starts it) */
-static int g_welcome_off;    /* the user clicked into the welcome page */
 static LONG g_pend_cp = -1;  /* where that paragraph is */
 static int g_making_pend;    /* that paragraph is being inserted right now */
 static int g_pend_line = -1; /* g_pend == -3 (a gap between blocks): source line it goes in front of */
@@ -2488,18 +2478,6 @@ static void render_preview(void)
     g_words = count_words(text, len);
     const char *src = text;
     size_t srclen = (size_t)len;
-    int only_space = 1;
-    for (int i = 0; i < len; i++)
-        if (text[i] != ' ' && text[i] != '\n' && text[i] != '\t') {
-            only_space = 0;
-            break;
-        }
-    g_welcome_shown = only_space && !g_has_path && g_raw_line < 0 && !g_welcome_off;
-    if (g_welcome_shown) {
-        src = welcome_md;
-        srclen = sizeof welcome_md - 1;
-    }
-
     md_node *doc = md_parse(src, srclen);
     md_expand_html(doc); /* HTML in the document is shown, safely */
     md_rtf_options opt;
@@ -2582,7 +2560,6 @@ static void raw_open(long line, int caret, POINT pt)
         SendMessageW(g_prev, EM_POSFROMCHAR, (WPARAM)&p, g_mcp[k]);
         y = p.y;
     }
-    if (line >= 0 && g_welcome_shown) line = 0;
     free(g_raw_last);
     g_raw_last = NULL;
     g_raw_shown = 0; /* the region on screen belongs to the old block */
@@ -3740,7 +3717,7 @@ static void gap_free(gap_map *m)
 static int caret_dead_at(LONG cp, LONG *eff)
 {
     if (eff) *eff = cp;
-    if (g_mcount == 0 || g_welcome_shown || g_raw_line >= 0 || !is_read()) return 0;
+    if (g_mcount == 0 || g_raw_line >= 0 || !is_read()) return 0;
     if (g_pend != -1 && cp == g_pend_cp) return 0;
     WCHAR *t = prev_text(cp > 0 ? cp - 1 : 0, cp + 1);
     if (!t) return 0;
@@ -3837,11 +3814,11 @@ static void gap_close_run(gap_map *m, int a_node, int b_node, const gap_unit *u,
 }
 
 /* Maps the gaps of the document shown in the Read view. Returns 0 when there
- * is nothing to map (welcome page, empty document, a block open as source). */
+ * is nothing to map (an empty document, a block open as source). */
 static int gap_build(gap_map *m)
 {
     memset(m, 0, sizeof *m);
-    if (g_mcount == 0 || g_welcome_shown || g_raw_line >= 0) return 0;
+    if (g_mcount == 0 || g_raw_line >= 0) return 0;
     int len = 0;
     char *text = editor_utf8(&len);
     if (!text) return 0;
@@ -4028,7 +4005,7 @@ static int gap_run_at(const gap_map *m, LONG cp)
  * direction dir): open the gap there, or move the caret back to text. */
 static void gap_resolve_ex(int dir, int may_open)
 {
-    if (!is_read() || g_raw_line >= 0 || g_rendering || g_welcome_shown) return;
+    if (!is_read() || g_raw_line >= 0 || g_rendering) return;
     pend_discard();
     CHARRANGE cr = get_sel(g_prev);
     LONG cp;
@@ -4174,7 +4151,6 @@ static void op_replace_all(const char *md, int is_markdown)
 {
     wys_flush();
     splice_source(0, editor_line_count() - 1, "");
-    g_welcome_off = 1;
     wys_render_at(0, 0);
     CHARRANGE z = get_sel(g_prev);
     g_pend = -2;
@@ -4800,7 +4776,6 @@ static int open_file(const WCHAR *path)
 /* Replaces the active tab's document with new text. */
 static void reset_document(const char *utf8)
 {
-    g_welcome_off = 0;
     WCHAR *text = util_utf8_to_wide(utf8 ? utf8 : "", -1);
     g_path[0] = 0;
     g_has_path = 0;
@@ -7308,7 +7283,7 @@ static void on_command(int id)
         return;
     }
     /* In the Read view, editing commands act on the formatted document. */
-    if (is_read() && g_raw_line < 0 && !g_raw_cmd && !g_welcome_shown && wys_command(id)) return;
+    if (is_read() && g_raw_line < 0 && !g_raw_cmd && wys_command(id)) return;
     /* ... or on the block that is open as Markdown source. */
     if (is_read() && g_raw_line >= 0 && !g_raw_cmd) {
         /* typing in the region is undone there first (RichEdit groups it) */
@@ -7611,13 +7586,13 @@ static void insert_dropped_images(const dropped_images *di)
     wys_flush();
     int k;
     if (di->at_caret) { /* pasted: after the block of the caret */
-        k = g_welcome_shown ? -1 : raw_line >= 0 ? marker_for_line(raw_line) : marker_for_cp(get_sel(g_prev).cpMin);
+        k = raw_line >= 0 ? marker_for_line(raw_line) : marker_for_cp(get_sel(g_prev).cpMin);
     } else {
         POINT c = di->pt;
         ScreenToClient(g_prev, &c);
         POINTL pl = {c.x, c.y};
         LONG cp = (LONG)SendMessageW(g_prev, EM_CHARFROMPOS, 0, (LPARAM)&pl);
-        k = g_welcome_shown ? -1 : marker_for_cp(cp);
+        k = marker_for_cp(cp);
     }
     int at = k >= 0 ? g_blk[k].end + 1 : editor_line_count();
     mdbuf o;
@@ -8259,7 +8234,6 @@ static spell_hit *spell_scan(HWND h, LONG a, LONG b, int *count)
     *count = 0;
     if (!speller()) return NULL;
     int read = h == g_prev;
-    if (read && g_welcome_shown) return NULL;
     if (a < 0) {
         RECT fr;
         SendMessageW(h, EM_GETRECT, 0, (LPARAM)&fr);
@@ -9107,7 +9081,7 @@ static void table_op(int op)
 static int caret_in_table(int *ok)
 {
     *ok = 0;
-    if (is_read() && (g_raw_line >= 0 || g_welcome_shown)) return 0;
+    if (is_read() && g_raw_line >= 0) return 0;
     int len = 0;
     char *t = editor_utf8(&len);
     if (!t) return 0;
@@ -9184,10 +9158,9 @@ static void insert_table(int rows, int cols)
     int at = 0, replace = 0;
     if (is_read()) {
         CHARRANGE cr = get_sel(g_prev);
-        if (g_welcome_shown || g_mcount == 0 || g_pend == -2) {
+        if (g_mcount == 0 || g_pend == -2) {
             at = 0;
             replace = 1;
-            g_welcome_off = 1;
         } else if (g_pend == -3 && cr.cpMin == g_pend_cp) {
             at = g_pend_line;
         } else if (g_pend >= 0 && g_pend < g_mcount && cr.cpMin == g_pend_cp) {
@@ -9398,7 +9371,7 @@ static void cmd_move_block(int dir)
     int line = 0, mline = 0;
     long off = 0, column = 0;
     if (is_read()) {
-        if (g_welcome_shown || g_mcount == 0) return;
+        if (g_mcount == 0) return;
         wys_flush();
         CHARRANGE cr = get_sel(g_prev);
         int k = marker_for_cp(cr.cpMin);
@@ -10155,13 +10128,12 @@ static void show_context_menu(HWND h, int sx, int sy)
     SetFocus(h);
 }
 
-/* The welcome page (or an empty document) gives way to an empty page where
- * typing starts the document: after a click, or when a key is typed straight
- * away (a new tab, say). */
-static int welcome_start(int click)
+/* An empty document gives way to an empty paragraph where typing starts the
+ * document: after a click, or when a key is typed straight away (a new tab,
+ * say). */
+static int empty_start(int click)
 {
-    if (!(g_welcome_shown || g_mcount == 0) || g_raw_line >= 0 || (!click && g_pend == -2)) return 0;
-    g_welcome_off = 1;
+    if (g_mcount != 0 || g_raw_line >= 0 || (!click && g_pend == -2)) return 0;
     render_preview();
     CHARRANGE z = get_sel(g_prev);
     g_pend = -2;
@@ -10169,14 +10141,115 @@ static int welcome_start(int click)
     return 1;
 }
 
+/* RichEdit draws a line or a table row that crosses the edge of the
+ * formatting rectangle in full, into the margin above or below it, and
+ * scrolls by moving the pixels already on screen. A row drawn half over
+ * the edge then stays behind in the margin, or moves up half drawn
+ * (issue #1). RichEdit also draws the lines a scroll uncovers at once,
+ * without a WM_PAINT. So once the view has scrolled, the whole view is
+ * painted again, and the margins are painted plain after every paint and
+ * after every message that may have drawn. */
+static HWND g_margin_h;
+static POINT g_margin_pos;
+
+static int margin_moved(HWND h)
+{
+    POINT sp = {0, 0};
+    SendMessageW(h, EM_GETSCROLLPOS, 0, (LPARAM)&sp);
+    return h != g_margin_h || sp.x != g_margin_pos.x || sp.y != g_margin_pos.y;
+}
+
+static void margin_before_paint(HWND h)
+{
+    if (margin_moved(h)) InvalidateRect(h, NULL, FALSE);
+    g_margin_h = h;
+    SendMessageW(h, EM_GETSCROLLPOS, 0, (LPARAM)&g_margin_pos);
+}
+
+static void margin_paint(HWND h)
+{
+    if (!IsWindowVisible(h)) return;
+    RECT rc, fr;
+    GetClientRect(h, &rc);
+    SendMessageW(h, EM_GETRECT, 0, (LPARAM)&fr);
+    RECT above = {rc.left, rc.top, rc.right, fr.top};
+    RECT below = {rc.left, fr.bottom, rc.right, rc.bottom};
+    if (above.bottom <= above.top && below.bottom <= below.top) return;
+    HDC dc = GetDC(h);
+    if (!dc) return;
+    HBRUSH br = CreateSolidBrush(P.doc_bg);
+    HideCaret(h);
+    if (above.bottom > above.top) FillRect(dc, &above, br);
+    if (below.bottom > below.top) FillRect(dc, &below, br);
+    ShowCaret(h);
+    DeleteObject(br);
+    ReleaseDC(h, dc);
+}
+
+/* After a message to the Read view: a scroll RichEdit did on its own is
+ * painted again in full, and the margins are cleaned after input, which
+ * may have redrawn the line under the caret. */
+static void margin_after(HWND h, UINT m, WPARAM w)
+{
+    static int busy;
+    if (busy || m == WM_PAINT || m == EM_GETSCROLLPOS || m == WM_NCDESTROY || m == WM_DESTROY) return;
+    busy = 1;
+    if (margin_moved(h)) {
+        InvalidateRect(h, NULL, FALSE);
+    } else {
+        switch (m) {
+        case WM_MOUSEMOVE:
+            if (!(w & MK_LBUTTON)) break;
+            /* fall through: a selection being dragged */
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_CHAR:
+        case WM_IME_CHAR:
+        case WM_IME_COMPOSITION:
+        case WM_PASTE:
+        case WM_CUT:
+        case WM_CLEAR:
+        case WM_UNDO:
+        case EM_UNDO:
+        case EM_REDO:
+        case EM_REPLACESEL:
+        case EM_STREAMIN:
+        case EM_SETCHARFORMAT:
+        case EM_SETPARAFORMAT:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_TIMER:
+            margin_paint(h);
+            break;
+        default:
+            break;
+        }
+    }
+    busy = 0;
+}
+
+static LRESULT preview_message(HWND h, UINT m, WPARAM w, LPARAM l);
+
 static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
 {
     (void)id;
     (void)ref;
+    LRESULT r = preview_message(h, m, w, l);
+    margin_after(h, m, w);
+    return r;
+}
+
+static LRESULT preview_message(HWND h, UINT m, WPARAM w, LPARAM l)
+{
     int active = g_raw_line >= 0; /* a block is open as Markdown source */
     if (m == WM_MOUSEWHEEL && wheel_scroll(h, w)) return 0;
     if (m == WM_PAINT) {
+        margin_before_paint(h);
         LRESULT r = DefSubclassProc(h, m, w, l);
+        margin_paint(h);
         spell_paint(h);
         return r;
     }
@@ -10198,7 +10271,7 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
             if (!raw_bounds(&rs, &re) || cr.cpMin < rs || cr.cpMin > re) raw_leave_at(pt);
             return r;
         }
-        if (welcome_start(1)) return r;
+        if (empty_start(1)) return r;
         /* a click between blocks or below the last one */
         if (g_pend_stale) {
             pend_discard();
@@ -10331,7 +10404,7 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
         switch (w) {
         case VK_RETURN:
             g_eat_char = 1;
-            if (!ctrl && !alt) welcome_start(0);
+            if (!ctrl && !alt) empty_start(0);
             if (!ctrl && !alt && shift) {
                 wys_line_break();
             } else if (!ctrl && !alt) {
@@ -10421,7 +10494,7 @@ static LRESULT CALLBACK preview_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PT
             return native_edit(h, m, w, l, k);
         }
         if (w < 0x20) return 0;
-        welcome_start(0);
+        empty_start(0);
         wys_char(h, m, w, l);
         return 0;
     }
